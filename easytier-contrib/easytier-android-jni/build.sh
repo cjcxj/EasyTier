@@ -73,11 +73,8 @@ build_for_target() {
     local android_target=$1
     echo -e "${YELLOW}构建目标: $android_target${NC}"
     
-    # 首先构建 easytier-ffi
-    echo -e "${YELLOW}构建 easytier-ffi for $android_target${NC}"
-    (cd $REPO_ROOT/easytier-contrib/easytier-ffi && cargo ndk -t $android_target build --release)
+    # 构建 JNI 库（现在是自包含的，不再需要 easytier-ffi）
     
-    # 构建 JNI 库
     cargo ndk -t $android_target build --release
     
     # 复制库文件到输出目录
@@ -85,7 +82,6 @@ build_for_target() {
     rust_target="${TARGET_MAP[$android_target]}"
     mkdir -p "$OUTPUT_DIR/$android_target"
     cp "$REPO_ROOT/target/$rust_target/release/libeasytier_android_jni.so" "$OUTPUT_DIR/$android_target/"
-    cp "$REPO_ROOT/target/$rust_target/release/libeasytier_ffi.so" "$OUTPUT_DIR/$android_target/"
     echo -e "${GREEN}库文件已复制到: $OUTPUT_DIR/$android_target/${NC}"
 }
 
@@ -121,9 +117,10 @@ ls -la "$OUTPUT_DIR"/*/
 
 echo ""
 echo -e "${YELLOW}使用说明:${NC}"
-echo "1. 将生成的 .so 文件复制到您的 Android 项目的 src/main/jniLibs/ 目录下"
-echo "2. 将 java/com/easytier/jni/EasyTierJNI.java 复制到您的 Android 项目中"
+echo "1. 将生成的 libeasytier_android_jni.so 文件复制到您的 Android 项目的 jniLibs/ 目录下"
+echo "2. 将 kotlin/com/easytier/jni/EasyTierJNI.kt 复制到您的 Android 项目中"
 echo "3. 在您的 Android 代码中调用 EasyTierJNI 类的方法"
 echo ""
-echo -e "${GREEN}注意: 此脚本使用 cargo-ndk 工具，无需手动设置复杂的环境变量${NC}"
+echo -e "${GREEN}注意: 此库是自包含的，无需额外的依赖库${NC}"
 echo -e "${GREEN}cargo-ndk 会自动处理交叉编译所需的工具链配置${NC}"
+
