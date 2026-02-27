@@ -8,7 +8,7 @@ use anyhow::Context;
 use tokio::sync::Mutex;
 
 use crate::{
-    common::{scoped_task::ScopedTask, stun::StunInfoCollectorTrait, PeerId},
+    common::{scoped_task::ScopedTask, stun::StunInfoCollectorTrait as _, PeerId},
     connector::udp_hole_punch::common::{
         try_connect_with_socket, UdpHolePunchListener, HOLE_PUNCH_PACKET_BODY_LEN,
     },
@@ -62,22 +62,39 @@ impl PunchBothEasySymHoleServer {
         }
 
         let global_ctx = self.common.get_global_ctx();
+
+        tracing::info!("send_punch_packet_both_easy_sym: creating probe socket for STUN");
+        let socket_count = request.udp_socket_count as usize;
+
+        // Create a probe socket and use it for STUN to get accurate base mapping.
+        // This socket will later be added to the UdpSocketArray, ensuring the base
+        // port comes from a socket that actually participates in hole punching.
+        let probe_socket = Arc::new(
+            tokio::net::UdpSocket::bind("0.0.0.0:0")
+                .await
+                .with_context(|| "failed to bind probe socket")?,
+        );
         let cur_mapped_addr = global_ctx
             .get_stun_info_collector()
-            .get_udp_port_mapping(0)
+            .get_udp_port_mapping_with_socket(probe_socket.clone())
             .await
-            .with_context(|| "failed to get udp port mapping")?;
+            .with_context(|| "failed to get udp port mapping with probe socket")?;
 
-        tracing::info!("send_punch_packet_hard_sym start");
-        let socket_count = request.udp_socket_count as usize;
+        tracing::info!(?cur_mapped_addr, "send_punch_packet_both_easy_sym: got base mapping from probe socket");
         let public_ips = request
             .public_ip
             .ok_or(anyhow::anyhow!("public_ip is required"))?;
         let transaction_id = request.transaction_id;
 
+        // Create UdpSocketArray with socket_count - 1, then add the probe socket
+        let remaining_count = socket_count.saturating_sub(1);
         let udp_array =
-            UdpSocketArray::new(socket_count, self.common.get_global_ctx().net_ns.clone());
-        udp_array.start().await?;
+            UdpSocketArray::new(remaining_count, self.common.get_global_ctx().net_ns.clone());
+        if remaining_count > 0 {
+            udp_array.start().await?;
+        }
+        // Add the probe socket into the array so it participates in hole punching
+        udp_array.add_new_socket(probe_socket).await?;
         udp_array.add_intreast_tid(transaction_id);
         let peer_mgr = self.common.get_peer_mgr();
 
@@ -202,18 +219,33 @@ impl PunchBothEasySymHoleClient {
 
         *is_busy = false;
 
-        let udp_array = UdpSocketArray::new(
-            UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM,
-            self.peer_mgr.get_global_ctx().net_ns.clone(),
-        );
-        udp_array.start().await?;
-
         let global_ctx = self.peer_mgr.get_global_ctx();
+
+        // Create a probe socket and use it for STUN to get accurate base mapping.
+        // This socket will later be added to the UdpSocketArray, ensuring the base
+        // port comes from a socket that actually participates in hole punching.
+        let probe_socket = Arc::new(
+            tokio::net::UdpSocket::bind("0.0.0.0:0")
+                .await
+                .with_context(|| "failed to bind probe socket")?,
+        );
         let cur_mapped_addr = global_ctx
             .get_stun_info_collector()
-            .get_udp_port_mapping(0)
+            .get_udp_port_mapping_with_socket(probe_socket.clone())
             .await
-            .with_context(|| "failed to get udp port mapping")?;
+            .with_context(|| "failed to get udp port mapping with probe socket")?;
+
+        // Create UdpSocketArray with N-1 sockets, then add the probe socket
+        let remaining_count = UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM.saturating_sub(1);
+        let udp_array = UdpSocketArray::new(
+            remaining_count,
+            self.peer_mgr.get_global_ctx().net_ns.clone(),
+        );
+        if remaining_count > 0 {
+            udp_array.start().await?;
+        }
+        // Add the probe socket into the array so it participates in hole punching
+        udp_array.add_new_socket(probe_socket).await?;
         let my_public_ip = match cur_mapped_addr.ip() {
             IpAddr::V4(v4) => v4,
             _ => {

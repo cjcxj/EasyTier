@@ -905,6 +905,17 @@ impl TcpNatTypeDetector {
 pub trait StunInfoCollectorTrait: Send + Sync {
     fn get_stun_info(&self) -> StunInfo;
     async fn get_udp_port_mapping(&self, local_port: u16) -> Result<SocketAddr, Error>;
+    /// Like get_udp_port_mapping, but uses an existing socket for the STUN probe.
+    /// This ensures the returned mapped address corresponds to the same socket
+    /// that will be used for hole punching, avoiding port drift on Symmetric NATs.
+    async fn get_udp_port_mapping_with_socket(
+        &self,
+        socket: Arc<UdpSocket>,
+    ) -> Result<SocketAddr, Error> {
+        // Default: fall back to port-based query
+        let port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
+        self.get_udp_port_mapping(port).await
+    }
     async fn get_tcp_port_mapping(&self, local_port: u16) -> Result<SocketAddr, Error>;
 }
 
@@ -1012,6 +1023,56 @@ impl StunInfoCollectorTrait for StunInfoCollector {
             }
         }
 
+        Err(Error::NotFound)
+    }
+
+    async fn get_udp_port_mapping_with_socket(
+        &self,
+        socket: Arc<UdpSocket>,
+    ) -> Result<SocketAddr, Error> {
+        self.start_stun_routine();
+
+        let mut stun_servers = self
+            .udp_nat_test_result
+            .read()
+            .unwrap()
+            .clone()
+            .map(|x| x.collect_available_stun_server())
+            .unwrap_or_default();
+
+        if stun_servers.is_empty() {
+            let mut host_resolver =
+                HostResolverIter::new(self.stun_servers.read().unwrap().clone(), 2, false);
+            while let Some(addr) = host_resolver.next().await {
+                stun_servers.push(addr);
+                if stun_servers.len() >= 2 {
+                    break;
+                }
+            }
+        }
+
+        if stun_servers.is_empty() {
+            return Err(Error::NotFound);
+        }
+
+        let mut client_builder = StunClientBuilder::new(socket);
+
+        for server in stun_servers.iter() {
+            let Ok(ret) = client_builder
+                .new_stun_client(*server)
+                .bind_request(false, false)
+                .await
+            else {
+                tracing::warn!(?server, "stun bind request failed");
+                continue;
+            };
+            if let Some(mapped_addr) = ret.mapped_socket_addr {
+                client_builder.stop().await;
+                return Ok(mapped_addr);
+            }
+        }
+
+        client_builder.stop().await;
         Err(Error::NotFound)
     }
 
@@ -1306,6 +1367,14 @@ impl StunInfoCollectorTrait for MockStunInfoCollector {
         if port == 0 {
             port = 40144;
         }
+        Ok(format!("127.0.0.1:{}", port).parse().unwrap())
+    }
+
+    async fn get_udp_port_mapping_with_socket(
+        &self,
+        socket: Arc<UdpSocket>,
+    ) -> Result<std::net::SocketAddr, Error> {
+        let port = socket.local_addr().map(|a| a.port()).unwrap_or(40144);
         Ok(format!("127.0.0.1:{}", port).parse().unwrap())
     }
 
