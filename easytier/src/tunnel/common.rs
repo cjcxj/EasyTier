@@ -570,8 +570,55 @@ pub fn bind<B: Bindable>(
         BindDev::Custom(s) => Some(s),
     };
     let socket = socket2::Socket::new(socket2::Domain::for_address(addr), B::TYPE, B::PROTOCOL)?;
+    // Android: 必须在 bind/connect 之前调用 VpnService.protect(fd)，
+    // 否则 socket 流量会被 VPN 路由捕获形成环回。详见 global_ctx::protect_socket_raw_fd。
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = socket.as_raw_fd() as i32;
+        if !crate::common::global_ctx::protect_socket_raw_fd(fd) {
+            tracing::warn!(
+                fd,
+                "protect_socket failed for socket binding to {:?}, aborting bind",
+                addr
+            );
+            return Err(TunnelError::IOError(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "VpnService.protect() failed",
+            )));
+        }
+    }
     setup_socket2_ext(&socket, &addr, dev, only_v6, socket_mark)?;
     B::finalize(socket)
+}
+
+/// 创建已 protect 的 tokio UdpSocket（Android 上调用 VpnService.protect）。
+/// 等价于 `tokio::net::UdpSocket::bind(addr).await`，但在 bind 之前 protect socket，
+/// 避免 VPN 路由环回。用于 ET peer 通信的 UDP socket（direct connector、
+/// udp hole punch、stun 等）。net_ns 由调用方通过 `_g` guard 管理。
+pub async fn protected_udp_bind(addr: SocketAddr) -> Result<tokio::net::UdpSocket, std::io::Error> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    // Android: protect 必须在 bind/connect 之前调用
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = socket.as_raw_fd() as i32;
+        if !crate::common::global_ctx::protect_socket_raw_fd(fd) {
+            tracing::warn!(fd, ?addr, "protect_socket failed for udp bind, aborting");
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "VpnService.protect() failed",
+            ));
+        }
+    }
+    setup_socket2_ext(&socket, &addr, None, false, None)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{:?}", e)))?;
+    let std_socket: std::net::UdpSocket = socket.into();
+    tokio::net::UdpSocket::from_std(std_socket)
 }
 
 pub fn reserve_buf(buf: &mut BytesMut, min_size: usize, max_size: usize) {

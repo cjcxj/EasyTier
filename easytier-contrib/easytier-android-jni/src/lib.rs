@@ -12,6 +12,8 @@
 //! - `listInstances()`: return running instance names and IDs as JSON.
 //! - `collectNetworkInfos()`: return running instance info as a JSON string.
 //! - `callJsonRpc(...)`: call an exposed EasyTier RPC service with JSON payload.
+//! - `setProtectSocketCallback(callback)`: register VpnService.protect(fd)
+//!   callback so ET sockets bypass the VPN route (Android VPN mode).
 //!
 //! Config server client APIs:
 //! - `startConfigServerClient(url, hostname, machineId, secureMode, callback)`:
@@ -33,6 +35,7 @@ mod error;
 mod json_rpc_api;
 mod logger;
 mod network_api;
+mod protect_api;
 mod strings;
 
 use jni::JNIEnv;
@@ -57,6 +60,26 @@ pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_setTunFd(
 ) -> jint {
     logger::init();
     network_api::set_tun_fd_jni(env, class, inst_name, fd)
+}
+
+/// Register or clear the VpnService.protect(fd) callback.
+///
+/// Java signature:
+/// `EasyTierJNI.setProtectSocketCallback(callback: ProtectSocketCallback?): Int`
+///
+/// Must be called before `runNetworkInstance` when running in Android VPN
+/// mode with `0.0.0.0/0` routes. The callback must implement
+/// `boolean onProtect(int fd)` and typically delegates to
+/// `VpnService.protect(fd)`. Pass null to clear a previously registered
+/// callback. On failure this returns `-1` and throws `RuntimeException`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_setProtectSocketCallback(
+    mut env: JNIEnv,
+    _class: JClass,
+    callback: JObject,
+) -> jint {
+    logger::init();
+    protect_api::set_protect_socket_callback_jni(&mut env, callback)
 }
 
 /// Validate a TOML network config string.

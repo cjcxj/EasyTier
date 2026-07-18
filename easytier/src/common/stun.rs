@@ -22,6 +22,7 @@ use stun_codec::rfc5389::methods::BINDING;
 use stun_codec::{Message, MessageClass, MessageDecoder, MessageEncoder};
 
 use crate::common::error::Error;
+use crate::tunnel::common::protected_udp_bind;
 
 use super::dns::resolve_txt_record;
 use super::stun_codec_ext::*;
@@ -617,7 +618,7 @@ impl UdpNatTypeDetector {
         source_port: u16,
         stun_server: SocketAddr,
     ) -> Result<BindRequestResponse, Error> {
-        let udp = Arc::new(UdpSocket::bind(format!("0.0.0.0:{}", source_port)).await?);
+        let udp = Arc::new(protected_udp_bind(format!("0.0.0.0:{}", source_port).parse().unwrap()).await?);
         let client_builder = StunClientBuilder::new(udp.clone());
         client_builder
             .new_stun_client(stun_server)
@@ -629,7 +630,7 @@ impl UdpNatTypeDetector {
         &self,
         source_port: u16,
     ) -> Result<StunNatTypeDetectResult, Error> {
-        let udp = Arc::new(UdpSocket::bind(format!("0.0.0.0:{}", source_port)).await?);
+        let udp = Arc::new(protected_udp_bind(format!("0.0.0.0:{}", source_port).parse().unwrap()).await?);
         self.detect_nat_type_with_socket(udp).await
     }
 
@@ -781,6 +782,16 @@ impl TcpStunClient {
             socket2::Type::STREAM,
             Some(socket2::Protocol::TCP),
         )?;
+
+        // Android: protect socket before bind/connect to avoid VPN routing loop
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = socket2_socket.as_raw_fd() as i32;
+            if !crate::common::global_ctx::protect_socket_raw_fd(fd) {
+                anyhow::bail!("VpnService.protect() failed for stun tcp socket");
+            }
+        }
 
         if bind_addr.is_ipv6() {
             socket2_socket.set_only_v6(true)?;
@@ -979,7 +990,7 @@ impl StunInfoCollectorTrait for StunInfoCollector {
     }
 
     async fn get_udp_port_mapping(&self, local_port: u16) -> Result<SocketAddr, Error> {
-        let udp = Arc::new(UdpSocket::bind(format!("0.0.0.0:{}", local_port)).await?);
+        let udp = Arc::new(protected_udp_bind(format!("0.0.0.0:{}", local_port).parse().unwrap()).await?);
         self.get_udp_port_mapping_with_socket(udp).await
     }
 
@@ -1156,7 +1167,7 @@ impl StunInfoCollector {
     async fn get_public_ipv6(servers: &[String]) -> Option<Ipv6Addr> {
         let mut ips = HostResolverIter::new(servers.to_vec(), 10, true);
         while let Some(ip) = ips.next().await {
-            let Ok(udp_socket) = UdpSocket::bind("[::]:0".to_string()).await else {
+            let Ok(udp_socket) = protected_udp_bind("[::]:0".parse().unwrap()).await else {
                 break;
             };
             let udp = Arc::new(udp_socket);

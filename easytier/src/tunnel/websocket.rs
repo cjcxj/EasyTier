@@ -288,6 +288,19 @@ impl WsTunnelConnector {
         } else {
             TcpSocket::new_v6()?
         };
+        // Android: protect before connect to avoid VPN routing loop
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = socket.as_raw_fd() as i32;
+            if !crate::common::global_ctx::protect_socket_raw_fd(fd) {
+                tracing::warn!(fd, ?addr, "protect_socket failed for websocket connect, aborting");
+                return Err(super::TunnelError::IOError(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "VpnService.protect() failed",
+                )));
+            }
+        }
         crate::tunnel::common::apply_socket_mark(
             &socket2::SockRef::from(&socket),
             self.socket_mark,

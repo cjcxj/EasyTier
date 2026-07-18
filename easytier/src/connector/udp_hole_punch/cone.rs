@@ -2,7 +2,6 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
 use quanta::Instant;
-use tokio::net::UdpSocket;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
@@ -19,7 +18,7 @@ use crate::{
         },
         rpc_types::{self, controller::BaseController},
     },
-    tunnel::{Tunnel, udp::new_hole_punch_packet},
+    tunnel::{Tunnel, common::protected_udp_bind, udp::new_hole_punch_packet},
 };
 
 use super::common::PunchHoleServerCommon;
@@ -141,7 +140,7 @@ impl PunchConeHoleClient {
 
         let local_socket = {
             let _g = self.peer_mgr.get_global_ctx().net_ns.guard();
-            Arc::new(UdpSocket::bind("0.0.0.0:0").await?)
+            Arc::new(protected_udp_bind("0.0.0.0:0".parse().unwrap()).await?)
         };
         let local_addr = local_socket
             .local_addr()

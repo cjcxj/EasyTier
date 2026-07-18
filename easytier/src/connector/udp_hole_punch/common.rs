@@ -21,6 +21,7 @@ use crate::{
     proto::common::NatType,
     tunnel::{
         Tunnel, TunnelConnCounter, TunnelListener as _,
+        common::protected_udp_bind,
         packet_def::{UDP_TUNNEL_HEADER_SIZE, UDPTunnelHeader, UdpPacketType},
         udp::{UdpTunnelConnector, UdpTunnelListener, new_hole_punch_packet},
     },
@@ -291,7 +292,7 @@ impl UdpSocketArray {
         while self.sockets.len() < self.max_socket_count {
             let socket = {
                 let _g = self.net_ns.guard();
-                Arc::new(UdpSocket::bind("0.0.0.0:0").await?)
+                Arc::new(protected_udp_bind("0.0.0.0:0".parse().unwrap()).await?)
             };
 
             self.add_new_socket(socket).await?;
@@ -376,7 +377,7 @@ impl UdpHolePunchListener {
     ) -> Result<Self, Error> {
         let socket = {
             let _g = peer_mgr.get_global_ctx().net_ns.guard();
-            Arc::new(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port.unwrap_or(0))).await?)
+            Arc::new(protected_udp_bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port.unwrap_or(0))).await?)
         };
         let local_port = socket.local_addr()?.port();
         let listen_url: url::Url = format!("udp://0.0.0.0:{local_port}").parse().unwrap();
@@ -718,7 +719,7 @@ async fn check_udp_socket_local_addr(
     global_ctx: ArcGlobalCtx,
     remote_mapped_addr: SocketAddr,
 ) -> Result<(), Error> {
-    let socket = UdpSocket::bind("0.0.0.0:0").await?;
+    let socket = protected_udp_bind("0.0.0.0:0".parse().unwrap()).await?;
     socket.connect(remote_mapped_addr).await?;
     if let Ok(local_addr) = socket.local_addr()
         && let Some(err) = easytier_managed_local_addr_error(&global_ctx, local_addr)

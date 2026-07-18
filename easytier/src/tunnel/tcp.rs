@@ -159,19 +159,31 @@ impl TcpTunnelConnector {
         addr: SocketAddr,
     ) -> Result<Box<dyn Tunnel>, super::TunnelError> {
         tracing::info!(url = ?self.addr, ?addr, "connect tcp start, bind addrs: {:?}", self.bind_addrs);
-        let stream = if self.socket_mark.is_some() {
-            // SO_MARK requires applying the option on the socket before
-            // connect, so go through TcpSocket rather than TcpStream::connect.
-            let socket = if addr.is_ipv4() {
-                TcpSocket::new_v4()?
-            } else {
-                TcpSocket::new_v6()?
-            };
-            apply_socket_mark(&socket2::SockRef::from(&socket), self.socket_mark)?;
-            socket.connect(addr).await?
+        // 始终走 TcpSocket 路径（而非 TcpStream::connect），以便在 connect 之前
+        // 调用 VpnService.protect(fd)（Android），避免 VPN 路由环回。
+        let socket = if addr.is_ipv4() {
+            TcpSocket::new_v4()?
         } else {
-            TcpStream::connect(addr).await?
+            TcpSocket::new_v6()?
         };
+        // Android: protect 必须在 connect 之前调用。
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = socket.as_raw_fd() as i32;
+            if !crate::common::global_ctx::protect_socket_raw_fd(fd) {
+                tracing::warn!(fd, ?addr, "protect_socket failed for tcp connect, aborting");
+                return Err(super::TunnelError::IOError(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "VpnService.protect() failed",
+                )));
+            }
+        }
+        // SO_MARK must be applied on the socket before connect.
+        if self.socket_mark.is_some() {
+            apply_socket_mark(&socket2::SockRef::from(&socket), self.socket_mark)?;
+        }
+        let stream = socket.connect(addr).await?;
         tracing::info!(url = ?self.addr, ?addr, "connect tcp succ");
         get_tunnel_with_tcp_stream(stream, self.addr.clone())
     }

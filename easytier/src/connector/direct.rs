@@ -42,6 +42,7 @@ use super::{
     udp_hole_punch,
 };
 use crate::tunnel::{FromUrl, IpScheme, TunnelScheme, matches_scheme};
+use crate::tunnel::common::protected_udp_bind;
 use anyhow::Context;
 use rand::Rng;
 use socket2::Protocol;
@@ -259,7 +260,7 @@ impl DirectConnectorManagerData {
         remote_url: &url::Url,
     ) -> Result<(PeerId, PeerConnId), Error> {
         let local_socket = Arc::new(
-            UdpSocket::bind("[::]:0")
+            protected_udp_bind("[::]:0".parse().unwrap())
                 .await
                 .with_context(|| format!("failed to bind local socket for {}", remote_url))?,
         );
@@ -325,7 +326,7 @@ impl DirectConnectorManagerData {
         let local_socket = {
             let _g = self.global_ctx.net_ns.guard();
             Arc::new(
-                UdpSocket::bind("0.0.0.0:0")
+                protected_udp_bind("0.0.0.0:0".parse().unwrap())
                     .await
                     .with_context(|| format!("failed to bind local socket for {}", remote_url))?,
             )

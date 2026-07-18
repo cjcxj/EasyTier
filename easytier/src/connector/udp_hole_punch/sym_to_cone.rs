@@ -12,7 +12,7 @@ use anyhow::Context;
 use guarden::defer;
 use quanta::Instant;
 use rand::{Rng, seq::SliceRandom};
-use tokio::{net::UdpSocket, sync::RwLock};
+use tokio::sync::RwLock;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Level;
 
@@ -33,7 +33,7 @@ use crate::{
         },
         rpc_types::{self, controller::BaseController},
     },
-    tunnel::{Tunnel, udp::new_hole_punch_packet},
+    tunnel::{Tunnel, common::protected_udp_bind, udp::new_hole_punch_packet},
 };
 
 use super::common::{PunchHoleServerCommon, UdpNatType, UdpSocketArray};
@@ -451,7 +451,7 @@ impl PunchSymToConeHoleClient {
         if self.try_direct_connect.load(Ordering::Relaxed)
             && let Ok(tunnel) = try_connect_with_socket(
                 global_ctx.clone(),
-                Arc::new(UdpSocket::bind("0.0.0.0:0").await?),
+                Arc::new(protected_udp_bind("0.0.0.0:0".parse().unwrap()).await?),
                 remote_mapped_addr.into(),
             )
             .await

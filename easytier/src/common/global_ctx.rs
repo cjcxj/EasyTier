@@ -2,12 +2,13 @@ use std::{
     collections::{BTreeSet, HashMap, hash_map::DefaultHasher},
     hash::Hasher,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
+use once_cell::sync::Lazy;
 
 use super::{
     PeerId,
@@ -37,6 +38,43 @@ use sha2::Sha256;
 use socket2::Protocol;
 
 pub type NetworkIdentity = crate::common::config::NetworkIdentity;
+
+/// Protect socket 回调函数类型：传入 fd（Unix RawFd），返回 true 表示 protect 成功。
+/// Android 上由 JNI 层注入，包装 VpnService.protect(fd)；其它平台不注册，默认成功。
+pub type ProtectSocketCallback = dyn Fn(i32) -> bool + Send + Sync;
+
+/// 全局 protect socket 回调存储。读多写少，用 RwLock。
+/// Android 单进程单 VpnService，全局唯一回调即可。
+static PROTECT_SOCKET_CB: Lazy<RwLock<Option<Arc<ProtectSocketCallback>>>> =
+    Lazy::new(|| RwLock::new(None));
+
+/// 注册全局 protect socket 回调。传入 None 可清除。
+/// 由 Android JNI 层在 VpnService 启动时调用。
+pub fn set_protect_socket_cb(cb: Option<Arc<ProtectSocketCallback>>) {
+    *PROTECT_SOCKET_CB.write().unwrap() = cb;
+}
+
+/// 调用已注册的 protect 回调保护给定 fd。
+/// 返回 false 表示 protect 失败（调用方应中止 socket 操作并返回错误），
+/// 返回 true 表示成功或未注册回调（非 Android 平台默认成功）。
+///
+/// 注意：fd 在 Unix 上为 RawFd，调用方需用 `as_raw_fd() as i32` 传入。
+/// 非 Unix 平台直接返回 true（无 protect 概念）。
+pub fn protect_socket_raw_fd(fd: i32) -> bool {
+    #[cfg(unix)]
+    {
+        let guard = PROTECT_SOCKET_CB.read().unwrap();
+        match guard.as_ref() {
+            Some(cb) => cb(fd),
+            None => true,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fd;
+        true
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum GlobalCtxEvent {
