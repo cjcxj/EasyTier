@@ -789,7 +789,10 @@ impl TcpStunClient {
             use std::os::fd::AsRawFd;
             let fd = socket2_socket.as_raw_fd() as i32;
             if !crate::common::global_ctx::protect_socket_raw_fd(fd) {
-                anyhow::bail!("VpnService.protect() failed for stun tcp socket");
+                return Err(anyhow::anyhow!(
+                    "VpnService.protect() failed for stun tcp socket"
+                )
+                .into());
             }
         }
 
