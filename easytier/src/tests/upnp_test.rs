@@ -209,6 +209,7 @@ impl StunInfoProvider for GatewayBackedStunCollector {
             min_port: 0,
             max_port: 0,
             public_ip: vec![self.external_ip.to_string()],
+            ..Default::default()
         }
     }
 

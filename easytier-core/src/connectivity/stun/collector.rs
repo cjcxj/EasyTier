@@ -470,6 +470,7 @@ where
                 .map(|result| result.max_port() as u32)
                 .or_else(|| tcp_result.as_ref().map(|result| result.max_port() as u32))
                 .unwrap_or(0),
+            ..Default::default()
         }
     }
 
