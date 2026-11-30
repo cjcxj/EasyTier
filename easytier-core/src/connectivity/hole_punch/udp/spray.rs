@@ -1,5 +1,6 @@
 use std::{net::Ipv4Addr, time::Duration};
 
+#[allow(unused_imports)]
 use crate::{
     connectivity::stun::{PortPattern, STEP_PROBE_PORT, pool_hosts, predicted_ports},
     foundation::time::Instant,

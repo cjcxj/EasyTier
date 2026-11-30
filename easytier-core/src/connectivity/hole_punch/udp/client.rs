@@ -16,7 +16,7 @@ use crate::{
     config::PeerId,
     connectivity::stun::StunInfoProvider,
     packet::{HOLE_PUNCH_PACKET_BODY_LEN, new_hole_punch_packet},
-+    proto::common::StunInfo,
+    proto::common::StunInfo,
     socket::udp::{UdpBindOptions, VirtualUdpSocket},
 };
 
