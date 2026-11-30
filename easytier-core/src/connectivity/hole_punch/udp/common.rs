@@ -1,5 +1,8 @@
+use std::{collections::BTreeSet, net::Ipv4Addr};
+
 use crate::{
     config::PeerId,
+    connectivity::stun::parse_pool_cidr,
     proto::common::{NatType, StunInfo},
 };
 
@@ -7,7 +10,23 @@ pub const BLACKLIST_TIMEOUT_SEC: u64 = 3600;
 
 /// Uses observed egress rotation to correct a peer's self-reported NAT class.
 pub fn effective_nat_type(info: &StunInfo) -> NatType {
-    NatType::try_from(info.udp_nat_type).unwrap_or(NatType::Unknown)
+    let reported = NatType::try_from(info.udp_nat_type).unwrap_or(NatType::Unknown);
+    let has_rotating_pool = info
+        .egress_pool_cidr
+        .as_deref()
+        .and_then(parse_pool_cidr)
+        .is_some_and(|(_, prefix_len)| prefix_len < 32);
+    let public_ipv4s = info
+        .public_ip
+        .iter()
+        .filter_map(|raw| raw.parse::<Ipv4Addr>().ok())
+        .collect::<BTreeSet<_>>();
+
+    if has_rotating_pool || public_ipv4s.len() >= 2 {
+        NatType::Symmetric
+    } else {
+        reported
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -108,8 +127,8 @@ impl UdpNatType {
         }
 
         if self.is_unknown() {
-            if other.is_sym() {
-                return UdpPunchClientMethod::None;
+            if other.is_sym() && !disable_sym_hole_punching {
+                return UdpPunchClientMethod::SymToCone;
             } else {
                 return UdpPunchClientMethod::ConeToCone;
             }
@@ -242,6 +261,14 @@ mod tests {
         assert_eq!(
             nat(NatType::Unknown).get_punch_hole_method(nat(NatType::Symmetric), false),
             UdpPunchClientMethod::SymToCone
+        );
+    }
+
+    #[test]
+    fn disabled_symmetric_punching_treats_unknown_to_symmetric_as_cone() {
+        assert_eq!(
+            nat(NatType::Unknown).get_punch_hole_method(nat(NatType::Symmetric), true),
+            UdpPunchClientMethod::ConeToCone
         );
     }
 

@@ -15,7 +15,6 @@ use crate::{
     config::PeerId,
     connectivity::stun::StunInfoProvider,
     foundation::task::{ExternalTaskSignal, PeerTaskLauncher, PeerTaskManager},
-    proto::common::NatType,
 };
 
 use crate::connectivity::hole_punch::policy::BackOff;
@@ -24,7 +23,7 @@ use super::{
     BLACKLIST_TIMEOUT_SEC, UdpBothEasySymPunchClient, UdpHolePunchClientError,
     UdpHolePunchPeerSource, UdpHolePunchRuntime, UdpHolePunchSignaling, UdpHolePunchTransportSink,
     UdpNatType, UdpPunchClientMethod, UdpPunchSocket, UdpPunchTaskInfo, UdpSymToConePunchClient,
-    collect_udp_punch_tasks, punch_cone_to_cone, should_blacklist_signal_error,
+    collect_udp_punch_tasks, effective_nat_type, punch_cone_to_cone, should_blacklist_signal_error,
 };
 
 #[derive(Clone, Default)]
@@ -397,10 +396,7 @@ where
 
     async fn collect_peers_need_task(&self) -> Vec<Self::CollectPeerItem> {
         let data = &self.0;
-        let my_nat_type = data.stun.get_stun_info().udp_nat_type;
-        let my_nat_type: UdpNatType = NatType::try_from(my_nat_type)
-            .unwrap_or(NatType::Unknown)
-            .into();
+        let my_nat_type: UdpNatType = effective_nat_type(&data.stun.get_stun_info()).into();
         if !my_nat_type.is_sym() {
             data.sym_to_cone_client.clear_udp_array().await;
         }

@@ -27,10 +27,13 @@ use crate::{
     },
 };
 
-use super::client::{
-    HostResolverIter, StunDnsRuntime, StunNatTypeDetectResult, StunSocketRuntime,
-    TcpNatTypeDetector, UdpNatTypeDetector, stun_udp_bind_options, tcp_bind_request,
-    udp_bind_request,
+use super::{
+    client::{
+        HostResolverIter, StunDnsRuntime, StunNatTypeDetectResult, StunSocketRuntime,
+        TcpNatTypeDetector, UdpNatTypeDetector, stun_udp_bind_options, tcp_bind_request,
+        udp_bind_request,
+    },
+    covering_pool_str,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -448,6 +451,10 @@ where
         if let Some(ip) = public_ipv6 {
             public_ip.insert(ip.to_string());
         }
+        let public_ipv4s = public_ip
+            .iter()
+            .filter_map(|raw| raw.parse::<Ipv4Addr>().ok())
+            .collect::<Vec<_>>();
 
         StunInfo {
             udp_nat_type: udp_result
@@ -470,6 +477,7 @@ where
                 .map(|result| result.max_port() as u32)
                 .or_else(|| tcp_result.as_ref().map(|result| result.max_port() as u32))
                 .unwrap_or(0),
+            egress_pool_cidr: covering_pool_str(&public_ipv4s),
             ..Default::default()
         }
     }

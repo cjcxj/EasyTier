@@ -24,7 +24,9 @@ use crate::{
 use super::{
     HolePunchRpcRegistry, HolePunchTunnelSink,
     tcp::{TcpHolePunchPeerSource, TcpPunchCandidate},
-    udp::{UdpHolePunchPeerSource, UdpHolePunchRpcSource, UdpPunchCandidate},
+    udp::{
+        UdpHolePunchPeerSource, UdpHolePunchRpcSource, UdpPunchCandidate, effective_nat_type,
+    },
 };
 
 #[async_trait]
@@ -47,11 +49,8 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
                 let udp_nat_type = route
                     .stun_info
                     .as_ref()
-                    .map(|info| info.udp_nat_type)
-                    .unwrap_or_default();
-                let Ok(udp_nat_type) = crate::proto::common::NatType::try_from(udp_nat_type) else {
-                    return None;
-                };
+                    .map(effective_nat_type)
+                    .unwrap_or(NatType::Unknown);
                 Some(UdpPunchCandidate {
                     peer_id: route.peer_id,
                     udp_nat_type,
