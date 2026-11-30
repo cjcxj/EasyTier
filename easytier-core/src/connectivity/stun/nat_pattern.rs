@@ -130,6 +130,18 @@ pub fn parse_pool_cidr(raw: &str) -> Option<(Ipv4Addr, u8)> {
     Some((Ipv4Addr::from(u32::from(ip) & mask), prefix_len))
 }
 
+pub fn pool_hosts(_raw: &str) -> Option<Vec<Ipv4Addr>> {
+    None
+}
+
+pub fn predicted_ports(
+    _pattern: &PortPattern,
+    _local_base_port: u16,
+    _count: usize,
+) -> Vec<u16> {
+    Vec::new()
+}
+
 /// Orders observed public IPv4 addresses with `primary` first, then `/16`-local
 /// addresses, then any remaining distant addresses, deduplicating all entries.
 pub fn prioritize_observed_ips<I>(primary: Option<Ipv4Addr>, ips: I) -> Vec<Ipv4Addr>
@@ -528,5 +540,64 @@ mod tests {
         assert!(!pat.port_preserve);
         assert_eq!(pat.block_min, 0);
         assert_eq!(pat.block_max, 0);
+    }
+
+    #[test]
+    fn pool_hosts_expands_bounded_ipv4_pool_in_network_order() {
+        assert_eq!(
+            pool_hosts("198.51.100.9/29"),
+            Some(
+                [
+                    Ipv4Addr::new(198, 51, 100, 8),
+                    Ipv4Addr::new(198, 51, 100, 9),
+                    Ipv4Addr::new(198, 51, 100, 10),
+                    Ipv4Addr::new(198, 51, 100, 11),
+                    Ipv4Addr::new(198, 51, 100, 12),
+                    Ipv4Addr::new(198, 51, 100, 13),
+                    Ipv4Addr::new(198, 51, 100, 14),
+                    Ipv4Addr::new(198, 51, 100, 15),
+                ]
+                .into_iter()
+                .collect()
+            )
+        );
+        assert_eq!(pool_hosts("198.51.100.0/19"), None);
+        assert_eq!(pool_hosts("not-a-pool"), None);
+    }
+
+    #[test]
+    fn predicted_ports_uses_port_preserve_offset() {
+        let pattern = PortPattern {
+            port_preserve: true,
+            port_preserve_offset: 1000,
+            ..Default::default()
+        };
+        assert_eq!(
+            predicted_ports(&pattern, 30000, 3),
+            vec![31000, 31001, 31002]
+        );
+    }
+
+    #[test]
+    fn predicted_ports_uses_step_and_pba_base_in_both_directions() {
+        let incremental = PortPattern {
+            port_step: 118,
+            block_min: 41000,
+            block_max: 41354,
+            ..Default::default()
+        };
+        assert_eq!(
+            predicted_ports(&incremental, 30000, 3),
+            vec![41000, 41118, 41236]
+        );
+
+        let decremental = PortPattern {
+            port_step: -118,
+            ..incremental
+        };
+        assert_eq!(
+            predicted_ports(&decremental, 30000, 3),
+            vec![41354, 41236, 41118]
+        );
     }
 }

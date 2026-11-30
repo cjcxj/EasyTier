@@ -2,11 +2,14 @@ mod binding;
 mod client;
 mod common;
 mod connector;
+#[cfg(test)]
+mod nat34_sim_tests;
 mod punch_listener;
 mod rpc;
 mod runtime;
 mod server;
 mod socket_array;
+mod spray;
 mod task;
 
 pub(crate) use binding::CoreUdpHolePunchService;

@@ -373,6 +373,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_binds_candidate_sockets_from_contiguous_base_port() {
+        let runtime = Arc::new(MockFactory::new());
+        let array = UdpSocketArray::new(2, runtime.clone());
+
+        array.start().await.unwrap();
+
+        let bind_options = runtime.bind_options.lock().await;
+        assert_eq!(
+            bind_options[0].local_addr,
+            Some("0.0.0.0:30000".parse().unwrap())
+        );
+        assert_eq!(
+            bind_options[1].local_addr,
+            Some("0.0.0.0:30001".parse().unwrap())
+        );
+    }
+
+    #[tokio::test]
     async fn start_binds_up_to_max_socket_count() {
         let runtime = Arc::new(MockFactory::new());
         let context = SocketContext::default()
@@ -390,9 +408,11 @@ mod tests {
             bind_options.as_slice(),
             &[
                 UdpBindOptions::hole_punch_candidate()
-                    .with_context(context.clone().with_ip_version(IpVersion::V4)),
+                    .with_context(context.clone().with_ip_version(IpVersion::V4))
+                    .with_local_addr(Some("0.0.0.0:30000".parse().unwrap())),
                 UdpBindOptions::hole_punch_candidate()
-                    .with_context(context.with_ip_version(IpVersion::V4)),
+                    .with_context(context.with_ip_version(IpVersion::V4))
+                    .with_local_addr(Some("0.0.0.0:30001".parse().unwrap())),
             ]
         );
     }

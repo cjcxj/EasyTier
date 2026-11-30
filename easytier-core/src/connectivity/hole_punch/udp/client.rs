@@ -16,6 +16,7 @@ use crate::{
     config::PeerId,
     connectivity::stun::StunInfoProvider,
     packet::{HOLE_PUNCH_PACKET_BODY_LEN, new_hole_punch_packet},
++    proto::common::StunInfo,
     socket::udp::{UdpBindOptions, VirtualUdpSocket},
 };
 
@@ -272,6 +273,7 @@ where
         dst_peer_id: PeerId,
         remote_mapped_addr: SocketAddr,
         public_ips: Vec<Ipv4Addr>,
+        stun_info: StunInfo,
         tid: u32,
         round: u32,
         port_index: u32,
@@ -282,6 +284,7 @@ where
             transaction_id: tid,
             round,
             port_index,
+            stun_info: Some(stun_info),
         };
         tracing::debug!(?req, "send punch packet for hard sym start");
         match signaling.send_punch_packet_hard_sym(dst_peer_id, req).await {
@@ -422,6 +425,7 @@ where
                 dst_peer_id,
                 remote_mapped_addr,
                 public_ips.clone(),
+                stun_info.clone(),
                 tid,
                 round,
                 port_index,
@@ -1115,6 +1119,7 @@ mod tests {
         assert_eq!(req.public_ips, vec![Ipv4Addr::new(127, 0, 0, 1)]);
         assert_eq!(req.round, 4);
         assert_eq!(req.port_index, 123);
+        assert!(req.stun_info.is_some());
         assert_eq!(last_port_idx, 321);
     }
 

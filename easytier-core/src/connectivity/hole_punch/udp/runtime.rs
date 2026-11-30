@@ -15,6 +15,7 @@ use crate::{
     },
     foundation::task::ExternalTaskSignal,
     peers::PeerConnectionOrigin,
++    proto::common::StunInfo,
     socket::{
         ListenerConnectionCounter, SocketContext,
         udp::{
@@ -118,6 +119,7 @@ pub struct SendPunchPacketHardSym {
     pub transaction_id: u32,
     pub port_index: u32,
     pub round: u32,
+    pub stun_info: Option<StunInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
