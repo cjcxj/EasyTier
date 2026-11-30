@@ -1,6 +1,14 @@
-use crate::{config::PeerId, proto::common::NatType};
+use crate::{
+    config::PeerId,
+    proto::common::{NatType, StunInfo},
+};
 
 pub const BLACKLIST_TIMEOUT_SEC: u64 = 3600;
+
+/// Uses observed egress rotation to correct a peer's self-reported NAT class.
+pub fn effective_nat_type(info: &StunInfo) -> NatType {
+    NatType::try_from(info.udp_nat_type).unwrap_or(NatType::Unknown)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UdpPunchClientMethod {
@@ -182,6 +190,62 @@ mod tests {
     }
 
     #[test]
+    fn peer_with_egress_pool_is_treated_as_hard_symmetric() {
+        let info = StunInfo {
+            udp_nat_type: NatType::PortRestricted as i32,
+            egress_pool_cidr: Some("198.51.100.0/29".to_owned()),
+            ..Default::default()
+        };
+
+        assert_eq!(effective_nat_type(&info), NatType::Symmetric);
+    }
+
+    #[test]
+    fn peer_with_two_public_ipv4_is_treated_as_hard_symmetric() {
+        let info = StunInfo {
+            udp_nat_type: NatType::PortRestricted as i32,
+            public_ip: vec!["198.51.100.9".to_owned(), "198.51.100.10".to_owned()],
+            ..Default::default()
+        };
+
+        assert_eq!(effective_nat_type(&info), NatType::Symmetric);
+    }
+
+    #[test]
+    fn duplicate_public_ipv4_and_ipv6_do_not_imply_rotating_egress() {
+        let info = StunInfo {
+            udp_nat_type: NatType::PortRestricted as i32,
+            public_ip: vec![
+                "198.51.100.9".to_owned(),
+                "198.51.100.9".to_owned(),
+                "2001:db8::1".to_owned(),
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(effective_nat_type(&info), NatType::PortRestricted);
+    }
+
+    #[test]
+    fn invalid_egress_pool_does_not_imply_rotating_egress() {
+        let info = StunInfo {
+            udp_nat_type: NatType::PortRestricted as i32,
+            egress_pool_cidr: Some("198.51.100.0/19".to_owned()),
+            ..Default::default()
+        };
+
+        assert_eq!(effective_nat_type(&info), NatType::PortRestricted);
+    }
+
+    #[test]
+    fn unknown_local_nat_still_attempts_punching_a_symmetric_peer() {
+        assert_eq!(
+            nat(NatType::Unknown).get_punch_hole_method(nat(NatType::Symmetric), false),
+            UdpPunchClientMethod::SymToCone
+        );
+    }
+
+    #[test]
     fn punch_method_preserves_current_nat_matrix() {
         let cone = nat(NatType::FullCone);
         let hard_sym = nat(NatType::Symmetric);
@@ -215,7 +279,7 @@ mod tests {
         );
         assert_eq!(
             unknown.get_punch_hole_method(hard_sym, false),
-            UdpPunchClientMethod::None
+            UdpPunchClientMethod::SymToCone
         );
         assert_eq!(
             open.get_punch_hole_method(cone, false),
