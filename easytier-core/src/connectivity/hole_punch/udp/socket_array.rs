@@ -84,6 +84,7 @@ where
         !self.sockets.is_empty()
     }
 
+    #[cfg(test)]
     pub fn contiguous_base_port(&self) -> Option<u16> {
         let port = self.contiguous_base_port.load(Ordering::Relaxed);
         (port != 0).then_some(port)
@@ -149,9 +150,8 @@ where
 
         let is_initial_start = self.sockets.is_empty();
         let previous_base = self.contiguous_base_port.load(Ordering::Relaxed);
-        let mut all_contiguous = base_port.is_some_and(|base| {
-            is_initial_start || previous_base == base
-        });
+        let mut all_contiguous =
+            base_port.is_some_and(|base| is_initial_start || previous_base == base);
         let mut attempted_ports = BTreeSet::new();
 
         while self.sockets.len() < self.max_socket_count {
@@ -168,48 +168,44 @@ where
                 })
             });
 
-            let socket = if let Some(port) = candidate_port {
-                let requested = SocketAddr::from(([0, 0, 0, 0], port));
-                match self
-                    .socket_factory
-                    .bind_udp(
-                        UdpBindOptions::hole_punch_candidate()
-                            .with_context(
-                                self.socket_context.clone().with_ip_version(IpVersion::V4),
-                            )
-                            .with_local_addr(Some(requested)),
-                    )
-                    .await
-                {
-                    Ok(socket) => socket,
-                    Err(error) => {
-                        tracing::debug!(
-                            ?error,
-                            port,
-                            "contiguous base port bind failed; falling back to ephemeral"
-                        );
-                        attempted_ports.insert(port);
-                        all_contiguous = false;
-                        self.socket_factory
-                            .bind_udp(
-                                UdpBindOptions::hole_punch_candidate().with_context(
-                                    self.socket_context
-                                        .clone()
-                                        .with_ip_version(IpVersion::V4),
-                                ),
-                            )
-                            .await?
+            let socket =
+                if let Some(port) = candidate_port {
+                    let requested = SocketAddr::from(([0, 0, 0, 0], port));
+                    match self
+                        .socket_factory
+                        .bind_udp(
+                            UdpBindOptions::hole_punch_candidate()
+                                .with_context(
+                                    self.socket_context.clone().with_ip_version(IpVersion::V4),
+                                )
+                                .with_local_addr(Some(requested)),
+                        )
+                        .await
+                    {
+                        Ok(socket) => socket,
+                        Err(error) => {
+                            tracing::debug!(
+                                ?error,
+                                port,
+                                "contiguous base port bind failed; falling back to ephemeral"
+                            );
+                            attempted_ports.insert(port);
+                            all_contiguous = false;
+                            self.socket_factory
+                                .bind_udp(UdpBindOptions::hole_punch_candidate().with_context(
+                                    self.socket_context.clone().with_ip_version(IpVersion::V4),
+                                ))
+                                .await?
+                        }
                     }
-                }
-            } else {
-                all_contiguous = false;
-                self.socket_factory
-                    .bind_udp(
-                        UdpBindOptions::hole_punch_candidate()
-                            .with_context(self.socket_context.clone().with_ip_version(IpVersion::V4)),
-                    )
-                    .await?
-            };
+                } else {
+                    all_contiguous = false;
+                    self.socket_factory
+                        .bind_udp(UdpBindOptions::hole_punch_candidate().with_context(
+                            self.socket_context.clone().with_ip_version(IpVersion::V4),
+                        ))
+                        .await?
+                };
 
             if let Some(port) = candidate_port
                 && socket.local_addr().ok().map(|addr| addr.port()) != Some(port)
@@ -500,12 +496,26 @@ mod tests {
         assert_eq!(array.contiguous_base_port(), None);
         let bind_options = runtime.bind_options.lock().await;
         assert_eq!(bind_options.len(), 3);
-        assert_eq!(bind_options[0].local_addr, Some("0.0.0.0:30000".parse().unwrap()));
+        assert_eq!(
+            bind_options[0].local_addr,
+            Some("0.0.0.0:30000".parse().unwrap())
+        );
         assert_eq!(bind_options[1].local_addr, None);
-        assert_eq!(bind_options[2].local_addr, Some("0.0.0.0:30001".parse().unwrap()));
+        assert_eq!(
+            bind_options[2].local_addr,
+            Some("0.0.0.0:30001".parse().unwrap())
+        );
         drop(bind_options);
-        assert!(array.sockets.contains_key(&"0.0.0.0:30001".parse().unwrap()));
-        assert!(array.sockets.contains_key(&"127.0.0.1:10000".parse().unwrap()));
+        assert!(
+            array
+                .sockets
+                .contains_key(&"0.0.0.0:30001".parse().unwrap())
+        );
+        assert!(
+            array
+                .sockets
+                .contains_key(&"127.0.0.1:10000".parse().unwrap())
+        );
     }
 
     #[tokio::test]
@@ -513,15 +523,16 @@ mod tests {
         let runtime = Arc::new(MockFactory::new());
         let array = UdpSocketArray::new(2, runtime.clone());
         array.start().await.unwrap();
-        array
-            .sockets
-            .remove(&"0.0.0.0:30000".parse().unwrap());
+        array.sockets.remove(&"0.0.0.0:30000".parse().unwrap());
 
         array.start().await.unwrap();
 
         let bind_options = runtime.bind_options.lock().await;
         assert_eq!(bind_options.len(), 3);
-        assert_eq!(bind_options[2].local_addr, Some("0.0.0.0:30000".parse().unwrap()));
+        assert_eq!(
+            bind_options[2].local_addr,
+            Some("0.0.0.0:30000".parse().unwrap())
+        );
         assert_eq!(array.contiguous_base_port(), Some(30000));
     }
 

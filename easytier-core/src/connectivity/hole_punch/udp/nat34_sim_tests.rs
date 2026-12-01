@@ -20,10 +20,9 @@ use crate::{
             SendPunchPacketBothEasySymResponse, SendPunchPacketCone, SendPunchPacketEasySym,
             SendPunchPacketHardSym, SendPunchPacketHardSymResponse, UdpHolePunchInbound,
             UdpHolePunchPeerSource, UdpHolePunchRuntime, UdpHolePunchServer,
-            UdpHolePunchSignalError, UdpHolePunchSignaling, UdpHolePunchTransportSink,
-            UdpNatType, UdpPunchAcceptor, UdpPunchCandidate, UdpPunchClientMethod,
-            UdpPunchListener, UdpPunchSocket, UdpResolvedPublicAddr, UdpSymPunchLock,
-            collect_udp_punch_tasks,
+            UdpHolePunchSignalError, UdpHolePunchSignaling, UdpHolePunchTransportSink, UdpNatType,
+            UdpPunchAcceptor, UdpPunchCandidate, UdpPunchClientMethod, UdpPunchListener,
+            UdpPunchSocket, UdpResolvedPublicAddr, UdpSymPunchLock, collect_udp_punch_tasks,
             connector::{UdpHolePunchConnectorData, UdpHolePunchConnectorParts},
             effective_nat_type,
         },
@@ -34,7 +33,7 @@ use crate::{
     proto::common::{NatType, PeerFeatureFlag, StunInfo},
     socket::{
         ListenerConnectionCounter,
-        udp::{UdpBindOptions, UdpSessionLayer, VirtualUdpSocket},
+        udp::{UdpBindOptions, UdpSessionLayer, UdpSessionSocket, VirtualUdpSocket},
     },
 };
 
@@ -62,6 +61,8 @@ enum SymEgressStrategy {
     },
 }
 
+type SimSocketSender = mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>;
+
 struct SimRouterState {
     cone_public_ip: Ipv4Addr,
     sym_egress: SymEgressStrategy,
@@ -79,7 +80,7 @@ struct SimRouterState {
     /// `(cone_mapped_public_addr, remote_public_addr)` opened by Cone outbound traffic
     cone_allowed_remotes: BTreeSet<(SocketAddr, SocketAddr)>,
     /// Local sockets registered by `(side, local_port)`
-    sockets: BTreeMap<(NatSide, u16), mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>>,
+    sockets: BTreeMap<(NatSide, u16), SimSocketSender>,
 }
 
 struct SimFabric {
@@ -113,7 +114,11 @@ impl SimFabric {
         })
     }
 
-    fn bind_socket(self: &Arc<Self>, side: NatSide, requested_port: Option<u16>) -> anyhow::Result<Arc<SimSocket>> {
+    fn bind_socket(
+        self: &Arc<Self>,
+        side: NatSide,
+        requested_port: Option<u16>,
+    ) -> anyhow::Result<Arc<SimSocket>> {
         let mut guard = self.state.lock().unwrap();
         let port = match requested_port.filter(|&p| p > 0) {
             Some(p) => {
@@ -196,7 +201,10 @@ impl SimFabric {
                 p.clamp(1024, 65535) as u16
             }
             SymPortAllocator::Block { min_port, max_port } => {
-                let span = (*max_port).saturating_sub(*min_port).saturating_add(1).max(1);
+                let span = (*max_port)
+                    .saturating_sub(*min_port)
+                    .saturating_add(1)
+                    .max(1);
                 let idx = state.sym_next_block_offset % span;
                 state.sym_next_block_offset = state.sym_next_block_offset.wrapping_add(1);
                 *min_port + idx
@@ -339,9 +347,10 @@ impl UdpHolePunchRuntime for SimRuntime {
         let local_port = socket.local_addr()?.port();
         let mapped_addr = match self.side {
             NatSide::Cone => self.fabric.resolve_cone_public_addr(local_port),
-            NatSide::Sym => self
-                .fabric
-                .resolve_sym_mapping_for_dst(local_port, SocketAddr::from(([198, 51, 100, 1], 3478))),
+            NatSide::Sym => self.fabric.resolve_sym_mapping_for_dst(
+                local_port,
+                SocketAddr::from(([198, 51, 100, 1], 3478)),
+            ),
         };
         Ok(UdpResolvedPublicAddr {
             mapped_addr,
@@ -354,7 +363,10 @@ impl UdpHolePunchRuntime for SimRuntime {
         _prefer_port_mapping: bool,
     ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
         let socket = self.fabric.bind_socket(self.side, None)?;
-        let mapped_addr = self.resolve_udp_public_addr(socket.clone()).await?.mapped_addr;
+        let mapped_addr = self
+            .resolve_udp_public_addr(socket.clone())
+            .await?
+            .mapped_addr;
         let layer = Arc::new(UdpSessionLayer::new(socket.clone()));
         let hole_punch_observers = layer.hole_punch_observers();
         let conn_counter = Arc::new(SimConnCounter {
@@ -376,7 +388,10 @@ impl UdpHolePunchRuntime for SimRuntime {
         port: u16,
     ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
         let socket = self.fabric.bind_socket(self.side, Some(port))?;
-        let mapped_addr = self.resolve_udp_public_addr(socket.clone()).await?.mapped_addr;
+        let mapped_addr = self
+            .resolve_udp_public_addr(socket.clone())
+            .await?
+            .mapped_addr;
         let layer = Arc::new(UdpSessionLayer::new(socket.clone()));
         let hole_punch_observers = layer.hole_punch_observers();
         let conn_counter = Arc::new(SimConnCounter {
@@ -450,7 +465,9 @@ impl StunInfoProvider for SimStunProvider {
 
     async fn get_udp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr> {
         let port = if local_port > 0 { local_port } else { 55000 };
-        Ok(self.fabric.resolve_sym_mapping_for_dst(port, self.anchor_dst))
+        Ok(self
+            .fabric
+            .resolve_sym_mapping_for_dst(port, self.anchor_dst))
     }
 
     async fn get_tcp_port_mapping(&self, _local_port: u16) -> anyhow::Result<SocketAddr> {
@@ -603,8 +620,8 @@ async fn setup_pair(
 
 async fn run_sym_task(
     sym_runtime: Arc<SimRuntime>,
-    sym_stun: Arc<SimStunProvider>,
     signaling: Arc<DirectServerSignaling<SimRuntime, SimTransportSink>>,
+    sym_stun: Arc<SimStunProvider>,
 ) -> Arc<SimTransportSink> {
     let info = sym_stun.get_stun_info();
     let my_nat_type: UdpNatType = effective_nat_type(&info).into();
@@ -644,7 +661,7 @@ async fn run_sym_task(
     });
     let connector = UdpHolePunchConnectorData::new(parts);
     tokio::time::timeout(
-        Duration::from_secs(20),
+        Duration::from_secs(30),
         connector.sym_to_cone(tasks.into_iter().next().unwrap()),
     )
     .await

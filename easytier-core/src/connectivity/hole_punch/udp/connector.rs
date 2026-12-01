@@ -311,9 +311,7 @@ where
                 break;
             }
 
-            if allow_initial_cone
-                && round == 0
-                && self.try_cone_before_sym.load(Ordering::Relaxed)
+            if allow_initial_cone && round == 0 && self.try_cone_before_sym.load(Ordering::Relaxed)
             {
                 let ret = punch_cone_to_cone(
                     self.runtime.clone(),

@@ -144,11 +144,7 @@ pub fn pool_hosts(raw: &str) -> Option<Vec<Ipv4Addr>> {
     )
 }
 
-pub fn predicted_ports(
-    pattern: &PortPattern,
-    local_base_port: u16,
-    count: usize,
-) -> Vec<u16> {
+pub fn predicted_ports(pattern: &PortPattern, local_base_port: u16, count: usize) -> Vec<u16> {
     if count == 0 {
         return Vec::new();
     }
@@ -165,10 +161,7 @@ pub fn predicted_ports(
         return ports;
     }
 
-    if pattern.port_step != 0
-        && pattern.block_min > 0
-        && pattern.block_max >= pattern.block_min
-    {
+    if pattern.port_step != 0 && pattern.block_min > 0 && pattern.block_max >= pattern.block_min {
         let base = if pattern.port_step > 0 {
             i64::from(pattern.block_min)
         } else {

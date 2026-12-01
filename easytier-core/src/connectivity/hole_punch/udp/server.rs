@@ -855,8 +855,9 @@ where
     S: VirtualUdpSocket + 'static,
 {
     let mut cold_ports = ports.to_vec();
-    if !cold_ports.is_empty() {
-        cold_ports.rotate_left(port_start_idx % cold_ports.len());
+    let cold_len = cold_ports.len();
+    if cold_len > 0 {
+        cold_ports.rotate_left(port_start_idx % cold_len);
     }
     let plan = super::spray::SprayPlan {
         targeted_ips: Vec::new(),
@@ -940,9 +941,7 @@ where
                     udp.send_to(&packet.into_bytes(), addr).await?;
                 }
                 sent_packets += 1;
-                if sent_packets
-                    >= plan.targeted_budget + plan.hot_budget + plan.cold_budget
-                {
+                if sent_packets >= plan.targeted_budget + plan.hot_budget + plan.cold_budget {
                     break 'cold;
                 }
             }
@@ -1774,9 +1773,10 @@ mod tests {
             .unwrap();
 
         let sent = socket.sent.lock().await;
-        assert!(sent.iter().any(|(_, addr)| {
-            addr.ip() == Ipv4Addr::new(198, 51, 100, 13)
-        }));
+        assert!(
+            sent.iter()
+                .any(|(_, addr)| { addr.ip() == Ipv4Addr::new(198, 51, 100, 13) })
+        );
     }
 
     #[tokio::test]
@@ -1910,10 +1910,9 @@ mod tests {
         };
 
         let pacer = SprayPacer::new();
-        let next_idx =
-            send_symmetric_hole_punch_packet_with_plan(&plan, socket.clone(), 9, &pacer)
-                .await
-                .unwrap();
+        let next_idx = send_symmetric_hole_punch_packet_with_plan(&plan, socket.clone(), 9, &pacer)
+            .await
+            .unwrap();
 
         assert_eq!(next_idx, 1);
         let sent = socket.sent.lock().await;

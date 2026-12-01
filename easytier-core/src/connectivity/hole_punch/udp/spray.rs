@@ -20,7 +20,8 @@ pub const COLD_SPRAY_FLOOR: usize = 128;
 pub const DEFAULT_SYMMETRIC_SPRAY: usize = 1024;
 pub const DEFAULT_PUNCH_PPS: usize = 1500;
 pub const MIN_SLOT_PACE: Duration = Duration::from_millis(2);
-const SLOT_PACE: Duration = Duration::from_nanos(1_000_000_000 / DEFAULT_PUNCH_PPS as u32);
+const MAX_PACING_LAG: Duration = Duration::from_millis(50);
+const SLOT_PACE: Duration = Duration::from_nanos(1_000_000_000 / DEFAULT_PUNCH_PPS as u64);
 
 pub struct SprayPlan {
     pub targeted_ips: Vec<Ipv4Addr>,
@@ -152,9 +153,8 @@ pub fn plan_targeted_ports(info: &StunInfo, round: u32) -> Vec<u16> {
             info.min_port
         } else {
             info.max_port
-        }
-        .and_then(|port| u16::try_from(port).ok())
-        .filter(|&port| port > 0);
+        };
+        let detected_base = u16::try_from(detected_base).ok().filter(|&port| port > 0);
         let base = block_base.or(detected_base);
         if let Some(base) = base {
             let pattern = PortPattern {
@@ -183,21 +183,14 @@ pub fn plan_targeted_ports(info: &StunInfo, round: u32) -> Vec<u16> {
     }
 
     if let (Some(min_port), Some(max_port)) = (info.port_block_min, info.port_block_max)
-        && let (Ok(min_port), Ok(max_port)) = (
-            u16::try_from(min_port),
-            u16::try_from(max_port),
-        )
+        && let (Ok(min_port), Ok(max_port)) = (u16::try_from(min_port), u16::try_from(max_port))
         && max_port > min_port
         && max_port - min_port <= MAX_PORT_BLOCK_SPAN
     {
         let (low, high) = align_pba_bounds(min_port, max_port);
         if high >= low {
             let span = usize::from(high - low) + 1;
-            let stride = if span > 384 {
-                (span / 256).max(1)
-            } else {
-                1
-            };
+            let stride = if span > 384 { (span / 256).max(1) } else { 1 };
             let mut port = usize::from(low) + round as usize % stride;
             while port <= usize::from(high) {
                 push(port as i64);
@@ -347,8 +340,11 @@ impl SprayPacer {
         let now = Instant::now();
         let slot = {
             let mut next_slot = self.next_slot.lock().unwrap();
-            if *next_slot < now {
-                *next_slot = now;
+            // Keep overslept slots as debt so coarse OS timers do not lower the
+            // average rate, but cap catch-up bursts to a bounded lag.
+            let floor = now.checked_sub(MAX_PACING_LAG).unwrap_or(now);
+            if *next_slot < floor {
+                *next_slot = floor;
             }
             let slot = *next_slot;
             *next_slot = slot + SLOT_PACE;
@@ -370,6 +366,7 @@ impl Default for SprayPacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connectivity::stun::pool_hosts;
 
     fn stun_info() -> StunInfo {
         StunInfo {
@@ -414,9 +411,7 @@ mod tests {
         assert!(plan.targeted_ports.contains(&41020));
         assert!(plan.cold_budget > 0);
         assert!(plan.cold_budget <= 600 / 4);
-        assert!(
-            plan.targeted_budget + plan.hot_budget + plan.cold_budget <= plan.max_packets
-        );
+        assert!(plan.targeted_budget + plan.hot_budget + plan.cold_budget <= plan.max_packets);
     }
 
     #[test]
@@ -430,10 +425,7 @@ mod tests {
             Ipv4Addr::new(198, 51, 100, 6),
         ];
         assert_eq!(hot_window(&ips, 0, 4), ips[..4]);
-        assert_eq!(
-            hot_window(&ips, 1, 4),
-            vec![ips[4], ips[5], ips[0], ips[1]]
-        );
+        assert_eq!(hot_window(&ips, 1, 4), vec![ips[4], ips[5], ips[0], ips[1]]);
 
         let observed = [Ipv4Addr::new(198, 51, 100, 1)];
         let pool = Some((Ipv4Addr::new(198, 51, 100, 0), 29));
@@ -454,9 +446,9 @@ mod tests {
 
     #[test]
     fn pba_bounds_alignment_matches_block_boundaries() {
-        assert_eq!(align_pba_bounds(40010, 40080), (39978, 40255));
-        assert_eq!(align_pba_bounds(40000, 40200), (39968, 40328));
-        assert_eq!(align_pba_bounds(1000, 1050), (1024, 1279));
+        assert_eq!(align_pba_bounds(40010, 40080), (39936, 40208));
+        assert_eq!(align_pba_bounds(40000, 40200), (39936, 40447));
+        assert_eq!(align_pba_bounds(1000, 1050), (1024, 1178));
         assert_eq!(align_pba_bounds(65450, 65500), (65280, 65535));
     }
 

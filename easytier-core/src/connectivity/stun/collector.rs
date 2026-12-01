@@ -28,12 +28,13 @@ use crate::{
 };
 
 use super::{
+    DEFAULT_STEP_SAMPLES, MAX_PORT_BLOCK_SPAN,
     client::{
         HostResolverIter, StunDnsRuntime, StunNatTypeDetectResult, StunSocketRuntime,
         TcpNatTypeDetector, UdpNatTypeDetector, stun_udp_bind_options, tcp_bind_request,
         udp_bind_request,
     },
-    covering_pool_str, measure_port_pattern, DEFAULT_STEP_SAMPLES, MAX_PORT_BLOCK_SPAN,
+    covering_pool_str, measure_port_pattern,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -891,9 +892,9 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
-        collector.started.store(true, Ordering::AcqRel);
+        collector.started.store(true, Ordering::Release);
         let mut result = StunNatTypeDetectResult::new(
-            super::client::StunTransport::Udp,
+            crate::connectivity::stun::client::StunTransport::Udp,
             "0.0.0.0:0".parse().unwrap(),
             Vec::new(),
         );
