@@ -32,6 +32,8 @@ use crate::{
 use crate::packet::stun::{Attribute, ChangeRequest, tid_to_u32, u32_to_tid};
 use stun_codec::rfc5389::methods::BINDING;
 
+use super::nat_pattern::PortPattern;
+
 pub trait StunSocketRuntime: VirtualUdpSocketFactory + VirtualTcpSocketFactory {}
 
 impl<T> StunSocketRuntime for T where T: VirtualUdpSocketFactory + VirtualTcpSocketFactory {}
@@ -398,10 +400,11 @@ pub struct StunNatTypeDetectResult {
     source_addr: SocketAddr,
     pub(super) stun_resps: Vec<BindRequestResponse>,
     pub(super) extra_bind_test: Option<BindRequestResponse>,
+    port_pattern: Option<PortPattern>,
 }
 
 impl StunNatTypeDetectResult {
-    fn new(
+    pub(super) fn new(
         transport: StunTransport,
         source_addr: SocketAddr,
         stun_resps: Vec<BindRequestResponse>,
@@ -411,6 +414,7 @@ impl StunNatTypeDetectResult {
             source_addr,
             stun_resps,
             extra_bind_test: None,
+            port_pattern: None,
         }
     }
 
@@ -531,6 +535,23 @@ impl StunNatTypeDetectResult {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
+    }
+
+    pub fn all_public_ips(&self) -> Vec<IpAddr> {
+        let mut seen = BTreeSet::new();
+        self.stun_resps
+            .iter()
+            .filter_map(|resp| resp.mapped_socket_addr.map(|addr| addr.ip()))
+            .filter(|ip| seen.insert(*ip))
+            .collect()
+    }
+
+    pub fn port_pattern(&self) -> Option<PortPattern> {
+        self.port_pattern.clone()
+    }
+
+    pub fn set_port_pattern(&mut self, pattern: PortPattern) {
+        self.port_pattern = Some(pattern);
     }
 
     pub fn collect_available_stun_server(&self) -> Vec<SocketAddr> {

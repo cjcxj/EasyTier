@@ -2,18 +2,23 @@ mod binding;
 mod client;
 mod common;
 mod connector;
+#[cfg(test)]
+mod nat34_sim_tests;
 mod punch_listener;
 mod rpc;
 mod runtime;
 mod server;
 mod socket_array;
+mod spray;
 mod task;
 
 pub(crate) use binding::CoreUdpHolePunchService;
 pub(crate) use client::{
     UdpBothEasySymPunchClient, UdpHolePunchClientError, UdpSymToConePunchClient, punch_cone_to_cone,
 };
-pub(crate) use common::{BLACKLIST_TIMEOUT_SEC, UdpNatType, UdpPunchClientMethod};
+pub(crate) use common::{
+    BLACKLIST_TIMEOUT_SEC, UdpNatType, UdpPunchClientMethod, effective_nat_type,
+};
 pub(crate) use connector::{UdpHolePunchConnector, UdpSymPunchLock};
 pub(crate) use punch_listener::{
     MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS, ReusableUdpPunchListener, can_reuse_port_mapping_listener,

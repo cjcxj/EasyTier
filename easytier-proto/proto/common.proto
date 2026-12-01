@@ -249,6 +249,24 @@ message StunInfo {
   repeated string public_ip = 4;
   uint32 min_port = 5;
   uint32 max_port = 6;
+  // Destination-rotating carrier CGNATs hand out a different public address per
+  // destination, so the addresses a peer observed at STUN servers are not the address
+  // it will be reached on. The tightest bounded prefix covering the observed set lets
+  // the far side spray the whole pool instead of only the sampled addresses.
+  optional string egress_pool_cidr = 7;
+  // External port delta per new local binding, measured by binding consecutive local
+  // source ports. Non-zero means the peer's mapping ports are predictable.
+  optional int32 port_step = 8;
+  // The NAT keeps the local source port (or a fixed offset of it), so target ports can
+  // be computed instead of guessed.
+  optional bool port_preserve = 9;
+  optional int32 port_preserve_offset = 10;
+  // Port-block allocation: the NAT allocates new mappings inside this narrow range.
+  optional uint32 port_block_min = 11;
+  optional uint32 port_block_max = 12;
+  // Local base port the peer bound its probe sockets from, so its contiguous binding
+  // scheme can be reproduced when planning which source ports to aim at.
+  optional uint32 local_probe_base_port = 13;
 }
 
 message PeerFeatureFlag {

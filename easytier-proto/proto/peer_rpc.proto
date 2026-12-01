@@ -233,6 +233,7 @@ message SendPunchPacketHardSymRequest {
   uint32 transaction_id = 3;
   uint32 port_index = 4;
   uint32 round = 5;
+  common.StunInfo stun_info = 6;
 }
 
 message SendPunchPacketHardSymResponse { uint32 next_port_index = 1; }

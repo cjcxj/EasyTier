@@ -108,6 +108,7 @@ fn hard_symmetric_request_to_rpc(request: SendPunchPacketHardSym) -> SendPunchPa
         transaction_id: request.transaction_id,
         port_index: request.port_index,
         round: request.round,
+        stun_info: request.stun_info,
     }
 }
 
@@ -396,6 +397,7 @@ fn hard_symmetric_request_from_rpc(
         transaction_id: input.transaction_id,
         port_index: input.port_index,
         round: input.round,
+        stun_info: input.stun_info,
     })
 }
 
@@ -696,6 +698,14 @@ mod tests {
             transaction_id: 13,
             port_index: 17,
             round: 19,
+            stun_info: Some(crate::proto::common::StunInfo {
+                egress_pool_cidr: Some("198.51.100.0/29".to_owned()),
+                port_step: Some(118),
+                port_block_min: Some(41000),
+                port_block_max: Some(41354),
+                local_probe_base_port: Some(30000),
+                ..Default::default()
+            }),
         };
 
         let rpc = hard_symmetric_request_to_rpc(request.clone());
