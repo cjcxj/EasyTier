@@ -57,6 +57,7 @@ where
     common: Arc<UdpHolePunchServerCommon<R, T>>,
     both_easy_sym_server: UdpBothEasySymPunchServer<R, T>,
     shuffled_port_vec: Arc<Vec<u16>>,
+    spray_pacer: SprayPacer,
     admission: RwLock<()>,
     stopping: AtomicBool,
 }
@@ -88,6 +89,7 @@ where
             common,
             both_easy_sym_server,
             shuffled_port_vec: Arc::new(shuffled_port_vec),
+            spray_pacer: SprayPacer::new(),
             admission: RwLock::new(()),
             stopping: AtomicBool::new(true),
         }
@@ -203,6 +205,7 @@ where
                 &request.public_ips,
                 0,
                 ports.len(),
+                &self.spray_pacer,
             )
             .await
             .with_context(|| "failed to send symmetric hole punch packet")?;
@@ -231,7 +234,7 @@ where
         }
 
         let last_port_index = request.port_index as usize;
-        let round = request.round.max(1);
+        let round = request.round;
         let mut max_k2: u32 = rand::thread_rng().gen_range(600..800);
         if round > 2 {
             max_k2 = (max_k2 * 2 / round).max(MAX_K1_FOR_RANDOM_HARD_SYM);
@@ -251,6 +254,7 @@ where
                 &plan,
                 listener.clone(),
                 request.transaction_id,
+                &self.spray_pacer,
             )
             .await
             .with_context(|| "failed to send symmetric hole punch packet randomly")?;
@@ -837,7 +841,7 @@ where
     Ok(())
 }
 
-#[tracing::instrument(err, ret(level = tracing::Level::DEBUG), skip(ports, udp))]
+#[tracing::instrument(err, ret(level = tracing::Level::DEBUG), skip(ports, udp, pacer))]
 pub async fn send_symmetric_hole_punch_packet<S>(
     ports: &[u16],
     udp: Arc<S>,
@@ -845,77 +849,111 @@ pub async fn send_symmetric_hole_punch_packet<S>(
     public_ips: &[Ipv4Addr],
     port_start_idx: usize,
     max_packets: usize,
+    pacer: &SprayPacer,
 ) -> anyhow::Result<usize>
 where
     S: VirtualUdpSocket + 'static,
 {
+    let mut cold_ports = ports.to_vec();
+    if !cold_ports.is_empty() {
+        cold_ports.rotate_left(port_start_idx % cold_ports.len());
+    }
     let plan = super::spray::SprayPlan {
+        targeted_ips: Vec::new(),
+        targeted_ports: Vec::new(),
+        targeted_budget: 0,
         hot_ips: Vec::new(),
         hot_ports: Vec::new(),
+        hot_budget: 0,
         cold_ips: public_ips.to_vec(),
-        cold_ports: ports.to_vec(),
+        cold_ports,
         cold_start: port_start_idx,
-        max_packets,
         cold_budget: max_packets,
+        port_vec_len: ports.len(),
+        max_packets,
     };
-    send_symmetric_hole_punch_packet_with_plan(&plan, udp, transaction_id).await
+    send_symmetric_hole_punch_packet_with_plan(&plan, udp, transaction_id, pacer).await
 }
 
-#[tracing::instrument(err, ret(level = tracing::Level::DEBUG), skip(plan, udp))]
+#[tracing::instrument(err, ret(level = tracing::Level::DEBUG), skip(plan, udp, pacer))]
 pub async fn send_symmetric_hole_punch_packet_with_plan<S>(
     plan: &super::spray::SprayPlan,
     udp: Arc<S>,
     transaction_id: u32,
+    pacer: &SprayPacer,
 ) -> anyhow::Result<usize>
 where
     S: VirtualUdpSocket + 'static,
 {
-    if plan.cold_ports.is_empty() || plan.cold_ips.is_empty() {
-        anyhow::bail!("symmetric spray requires candidate ports and public ips");
+    if plan.max_packets == 0 {
+        return Ok(0);
+    }
+    if plan.targeted_budget + plan.hot_budget + plan.cold_budget == 0 {
+        anyhow::bail!("symmetric spray has no planned targets");
     }
 
-    let mut pacer = SprayPacer::new();
     let mut sent_packets = 0usize;
-    let hot_budget = plan
-        .max_packets
-        .saturating_sub(plan.cold_budget)
-        .min(plan.hot_ips.len().saturating_mul(plan.hot_ports.len()));
 
-    if hot_budget > 0 {
-        'hot: for port in &plan.hot_ports {
-            for pub_ip in &plan.hot_ips {
+    if plan.targeted_budget > 0 {
+        'targeted: for port in &plan.targeted_ports {
+            for pub_ip in &plan.targeted_ips {
                 let addr = SocketAddr::V4(SocketAddrV4::new(*pub_ip, *port));
                 for _ in 0..3 {
+                    pacer.wait_turn().await;
                     let packet = new_hole_punch_packet(transaction_id, HOLE_PUNCH_PACKET_BODY_LEN);
                     udp.send_to(&packet.into_bytes(), addr).await?;
                 }
                 sent_packets += 1;
-                pacer.wait_turn().await;
-                if sent_packets >= hot_budget {
+                if sent_packets >= plan.targeted_budget {
+                    break 'targeted;
+                }
+            }
+        }
+    }
+
+    if plan.hot_budget > 0 {
+        'hot: for port in &plan.hot_ports {
+            for pub_ip in &plan.hot_ips {
+                let addr = SocketAddr::V4(SocketAddrV4::new(*pub_ip, *port));
+                for _ in 0..3 {
+                    pacer.wait_turn().await;
+                    let packet = new_hole_punch_packet(transaction_id, HOLE_PUNCH_PACKET_BODY_LEN);
+                    udp.send_to(&packet.into_bytes(), addr).await?;
+                }
+                sent_packets += 1;
+                if sent_packets >= plan.targeted_budget + plan.hot_budget {
                     break 'hot;
                 }
             }
         }
     }
 
-    let mut cur_port_idx = plan.cold_start % plan.cold_ports.len();
-    while sent_packets < plan.max_packets {
-        let port = plan.cold_ports[cur_port_idx];
-        for pub_ip in &plan.cold_ips {
-            let addr = SocketAddr::V4(SocketAddrV4::new(*pub_ip, port));
-            for _ in 0..3 {
-                let packet = new_hole_punch_packet(transaction_id, HOLE_PUNCH_PACKET_BODY_LEN);
-                udp.send_to(&packet.into_bytes(), addr).await?;
-            }
-            sent_packets += 1;
-            pacer.wait_turn().await;
-            if sent_packets >= plan.max_packets {
-                break;
+    let mut cold_ports_used = 0usize;
+    if plan.cold_budget > 0 {
+        'cold: for port in &plan.cold_ports {
+            cold_ports_used += 1;
+            for pub_ip in &plan.cold_ips {
+                let addr = SocketAddr::V4(SocketAddrV4::new(*pub_ip, *port));
+                for _ in 0..3 {
+                    pacer.wait_turn().await;
+                    let packet = new_hole_punch_packet(transaction_id, HOLE_PUNCH_PACKET_BODY_LEN);
+                    udp.send_to(&packet.into_bytes(), addr).await?;
+                }
+                sent_packets += 1;
+                if sent_packets
+                    >= plan.targeted_budget + plan.hot_budget + plan.cold_budget
+                {
+                    break 'cold;
+                }
             }
         }
-        cur_port_idx = (cur_port_idx + 1) % plan.cold_ports.len();
     }
-    Ok(cur_port_idx)
+
+    if plan.port_vec_len == 0 {
+        Ok(0)
+    } else {
+        Ok((plan.cold_start + cold_ports_used) % plan.port_vec_len)
+    }
 }
 
 pub struct UdpBothEasySymPunchServer<R, T>
@@ -1725,7 +1763,7 @@ mod tests {
                 listener_mapped_addr,
                 public_ips: vec![Ipv4Addr::new(198, 51, 100, 8)],
                 transaction_id: 9,
-                round: 0,
+                round: 2,
                 port_index: 0,
                 stun_info: Some(StunInfo {
                     egress_pool_cidr: Some("198.51.100.8/29".to_owned()),
@@ -1736,11 +1774,9 @@ mod tests {
             .unwrap();
 
         let sent = socket.sent.lock().await;
-        for last_octet in 8..=15 {
-            assert!(sent.iter().any(|(_, addr)| {
-                addr.ip() == Ipv4Addr::new(198, 51, 100, last_octet)
-            }));
-        }
+        assert!(sent.iter().any(|(_, addr)| {
+            addr.ip() == Ipv4Addr::new(198, 51, 100, 13)
+        }));
     }
 
     #[tokio::test]
@@ -1834,6 +1870,7 @@ mod tests {
             incoming: StdMutex::new(VecDeque::new()),
             incoming_notify: tokio::sync::Notify::new(),
         });
+        let pacer = SprayPacer::new();
         let next_idx = send_symmetric_hole_punch_packet(
             &[10, 11, 12],
             socket.clone(),
@@ -1841,6 +1878,7 @@ mod tests {
             &[Ipv4Addr::new(198, 51, 100, 1)],
             1,
             2,
+            &pacer,
         )
         .await
         .unwrap();
@@ -1857,18 +1895,25 @@ mod tests {
         let listener = listener(10008, Vec::new());
         let socket = listener.socket.clone();
         let plan = super::super::spray::SprayPlan {
+            targeted_ips: Vec::new(),
+            targeted_ports: Vec::new(),
+            targeted_budget: 0,
             hot_ips: vec![Ipv4Addr::new(198, 51, 100, 1)],
             hot_ports: vec![5000],
+            hot_budget: 2,
             cold_ips: vec![Ipv4Addr::new(198, 51, 100, 2)],
-            cold_ports: vec![6000, 6001, 6002],
+            cold_ports: vec![6001, 6002, 6000],
             cold_start: 1,
-            max_packets: 4,
             cold_budget: 2,
+            port_vec_len: 3,
+            max_packets: 4,
         };
 
-        let next_idx = send_symmetric_hole_punch_packet_with_plan(&plan, socket.clone(), 9)
-            .await
-            .unwrap();
+        let pacer = SprayPacer::new();
+        let next_idx =
+            send_symmetric_hole_punch_packet_with_plan(&plan, socket.clone(), 9, &pacer)
+                .await
+                .unwrap();
 
         assert_eq!(next_idx, 1);
         let sent = socket.sent.lock().await;
@@ -1889,6 +1934,7 @@ mod tests {
             incoming_notify: tokio::sync::Notify::new(),
         });
 
+        let pacer = SprayPacer::new();
         let err = send_symmetric_hole_punch_packet(
             &[10],
             socket.clone(),
@@ -1896,6 +1942,7 @@ mod tests {
             &[Ipv4Addr::new(198, 51, 100, 1)],
             0,
             1,
+            &pacer,
         )
         .await
         .unwrap_err();

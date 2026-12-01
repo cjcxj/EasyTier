@@ -77,20 +77,29 @@ impl UdpHolePunchBlacklist {
     }
 }
 
-struct UdpHolePunchConnectorParts<P, S, T, R>
+pub(crate) const CONE_ESCALATE_AFTER_ROUNDS: u32 = 2;
+
+pub(crate) fn should_escalate_cone_to_sym(
+    failed_rounds: u32,
+    disable_sym_hole_punching: bool,
+) -> bool {
+    !disable_sym_hole_punching && failed_rounds >= CONE_ESCALATE_AFTER_ROUNDS
+}
+
+pub(crate) struct UdpHolePunchConnectorParts<P, S, T, R>
 where
     P: UdpHolePunchPeerSource + 'static,
     S: UdpHolePunchSignaling + 'static,
     T: UdpHolePunchTransportSink + 'static,
     R: UdpHolePunchRuntime,
 {
-    peer_source: Arc<P>,
-    signaling: Arc<S>,
-    transport_sink: Arc<T>,
-    runtime: Arc<R>,
-    stun: Arc<dyn StunInfoProvider>,
-    sym_punch_lock: UdpSymPunchLock,
-    try_cone_before_sym: AtomicBool,
+    pub(crate) peer_source: Arc<P>,
+    pub(crate) signaling: Arc<S>,
+    pub(crate) transport_sink: Arc<T>,
+    pub(crate) runtime: Arc<R>,
+    pub(crate) stun: Arc<dyn StunInfoProvider>,
+    pub(crate) sym_punch_lock: UdpSymPunchLock,
+    pub(crate) try_cone_before_sym: AtomicBool,
 }
 
 pub struct UdpHolePunchConnectorData<P, S, T, R>
@@ -119,7 +128,7 @@ where
     T: UdpHolePunchTransportSink + 'static,
     R: UdpHolePunchRuntime,
 {
-    fn new(parts: Arc<UdpHolePunchConnectorParts<P, S, T, R>>) -> Arc<Self> {
+    pub(crate) fn new(parts: Arc<UdpHolePunchConnectorParts<P, S, T, R>>) -> Arc<Self> {
         Arc::new(Self {
             peer_source: parts.peer_source.clone(),
             signaling: parts.signaling.clone(),
@@ -225,8 +234,12 @@ where
     }
 
     #[tracing::instrument(skip(self))]
-    async fn cone_to_cone(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
+    pub(crate) async fn cone_to_cone(
+        self: Arc<Self>,
+        task_info: UdpPunchTaskInfo,
+    ) -> Result<(), Error> {
         let mut backoff = BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000]);
+        let mut failed_rounds = 0u32;
 
         loop {
             backoff.sleep_for_next_backoff().await;
@@ -249,13 +262,43 @@ where
             {
                 break;
             }
+
+            if self.should_skip_blacklisted(task_info.dst_peer_id) {
+                break;
+            }
+
+            failed_rounds = failed_rounds.saturating_add(1);
+            let disable_sym = self
+                .peer_source
+                .p2p_policy_flags()
+                .disable_sym_hole_punching;
+            if should_escalate_cone_to_sym(failed_rounds, disable_sym) {
+                tracing::info!(
+                    dst_peer_id = task_info.dst_peer_id,
+                    my_nat_type = ?task_info.my_nat_type,
+                    failed_rounds,
+                    "cone hole punching stalled; escalating to symmetric traversal"
+                );
+                return self.sym_to_cone_inner(task_info, false).await;
+            }
         }
 
         Ok(())
     }
 
     #[tracing::instrument(skip(self))]
-    async fn sym_to_cone(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
+    pub(crate) async fn sym_to_cone(
+        self: Arc<Self>,
+        task_info: UdpPunchTaskInfo,
+    ) -> Result<(), Error> {
+        self.sym_to_cone_inner(task_info, true).await
+    }
+
+    async fn sym_to_cone_inner(
+        self: Arc<Self>,
+        task_info: UdpPunchTaskInfo,
+        allow_initial_cone: bool,
+    ) -> Result<(), Error> {
         let mut backoff =
             BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000, 64000]);
         let mut round = 0;
@@ -268,7 +311,10 @@ where
                 break;
             }
 
-            if self.try_cone_before_sym.load(Ordering::Relaxed) {
+            if allow_initial_cone
+                && round == 0
+                && self.try_cone_before_sym.load(Ordering::Relaxed)
+            {
                 let ret = punch_cone_to_cone(
                     self.runtime.clone(),
                     self.signaling.clone(),
@@ -510,7 +556,24 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::UdpSymPunchLock;
+    use super::{CONE_ESCALATE_AFTER_ROUNDS, UdpSymPunchLock, should_escalate_cone_to_sym};
+
+    #[test]
+    fn cone_failures_escalate_only_when_symmetric_punching_is_enabled() {
+        assert!(!should_escalate_cone_to_sym(0, false));
+        assert!(!should_escalate_cone_to_sym(
+            CONE_ESCALATE_AFTER_ROUNDS - 1,
+            false
+        ));
+        assert!(should_escalate_cone_to_sym(
+            CONE_ESCALATE_AFTER_ROUNDS,
+            false
+        ));
+        assert!(!should_escalate_cone_to_sym(
+            CONE_ESCALATE_AFTER_ROUNDS,
+            true
+        ));
+    }
 
     #[test]
     fn symmetric_punch_locks_are_scoped_per_instance() {

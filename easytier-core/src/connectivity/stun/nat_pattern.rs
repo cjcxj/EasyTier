@@ -130,16 +130,66 @@ pub fn parse_pool_cidr(raw: &str) -> Option<(Ipv4Addr, u8)> {
     Some((Ipv4Addr::from(u32::from(ip) & mask), prefix_len))
 }
 
-pub fn pool_hosts(_raw: &str) -> Option<Vec<Ipv4Addr>> {
-    None
+pub fn pool_hosts(raw: &str) -> Option<Vec<Ipv4Addr>> {
+    let (network, prefix_len) = parse_pool_cidr(raw)?;
+    if prefix_len < 26 {
+        return None;
+    }
+    let host_count = 1u32 << (32 - prefix_len);
+    let base = u32::from(network);
+    Some(
+        (0..host_count)
+            .map(|offset| Ipv4Addr::from(base + offset))
+            .collect(),
+    )
 }
 
 pub fn predicted_ports(
-    _pattern: &PortPattern,
-    _local_base_port: u16,
-    _count: usize,
+    pattern: &PortPattern,
+    local_base_port: u16,
+    count: usize,
 ) -> Vec<u16> {
-    Vec::new()
+    if count == 0 {
+        return Vec::new();
+    }
+
+    let mut ports = Vec::with_capacity(count);
+    if pattern.port_preserve {
+        let base = i64::from(local_base_port) + i64::from(pattern.port_preserve_offset);
+        for index in 0..count {
+            let port = base + index as i64;
+            if (1..=u16::MAX as i64).contains(&port) {
+                ports.push(port as u16);
+            }
+        }
+        return ports;
+    }
+
+    if pattern.port_step != 0
+        && pattern.block_min > 0
+        && pattern.block_max >= pattern.block_min
+    {
+        let base = if pattern.port_step > 0 {
+            i64::from(pattern.block_min)
+        } else {
+            i64::from(pattern.block_max)
+        };
+        for index in 0..count {
+            let port = base + i64::from(pattern.port_step) * index as i64;
+            if (1..=u16::MAX as i64).contains(&port) {
+                ports.push(port as u16);
+            }
+        }
+        return ports;
+    }
+
+    if pattern.block_min > 0 && pattern.block_max >= pattern.block_min {
+        let available = usize::from(pattern.block_max - pattern.block_min) + 1;
+        for offset in 0..count.min(available) {
+            ports.push(pattern.block_min + offset as u16);
+        }
+    }
+    ports
 }
 
 /// Orders observed public IPv4 addresses with `primary` first, then `/16`-local

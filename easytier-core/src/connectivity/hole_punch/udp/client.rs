@@ -24,6 +24,7 @@ use super::{
     SelectPunchListener, SendPunchPacketBothEasySym, SendPunchPacketCone, SendPunchPacketEasySym,
     SendPunchPacketHardSym, UdpHolePunchRuntime, UdpHolePunchSignalError, UdpHolePunchSignaling,
     UdpNatType, UdpPunchSocket, UdpSocketArray,
+    spray::HARD_SYM_SOCKET_COUNT as UDP_ARRAY_SIZE_FOR_HARD_SYM,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -36,7 +37,6 @@ pub enum UdpHolePunchClientError {
 
 pub type UdpHolePunchClientResult<T> = Result<T, UdpHolePunchClientError>;
 
-const UDP_ARRAY_SIZE_FOR_HARD_SYM: usize = 84;
 const UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM: usize = 25;
 const DST_PORT_OFFSET: u16 = 20;
 const REMOTE_WAIT_TIME_MS: u64 = 5000;
@@ -272,12 +272,16 @@ where
         signaling: Arc<S>,
         dst_peer_id: PeerId,
         remote_mapped_addr: SocketAddr,
-        public_ips: Vec<Ipv4Addr>,
         stun_info: StunInfo,
         tid: u32,
         round: u32,
         port_index: u32,
     ) -> Option<u32> {
+        let public_ips = stun_info
+            .public_ip
+            .iter()
+            .filter_map(|raw| raw.parse::<Ipv4Addr>().ok())
+            .collect();
         let req = SendPunchPacketHardSym {
             listener_mapped_addr: remote_mapped_addr,
             public_ips,
@@ -424,7 +428,6 @@ where
                 signaling,
                 dst_peer_id,
                 remote_mapped_addr,
-                public_ips.clone(),
                 stun_info.clone(),
                 tid,
                 round,

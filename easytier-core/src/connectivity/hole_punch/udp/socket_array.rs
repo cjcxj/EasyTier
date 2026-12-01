@@ -1,7 +1,11 @@
 use std::{
+    collections::BTreeSet,
     fmt::Debug,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU16, Ordering},
+    },
 };
 
 use dashmap::DashMap;
@@ -9,6 +13,7 @@ use tokio::task::JoinSet;
 use tracing::{Instrument, Level, instrument};
 
 use crate::{
+    connectivity::stun::STEP_PROBE_PORT,
     foundation::task::reap_joinset_background,
     packet::{HOLE_PUNCH_PACKET_BODY_LEN, hole_punch_packet_tid},
     socket::{
@@ -43,6 +48,8 @@ where
     tasks: Arc<Mutex<JoinSet<()>>>,
 
     tid_to_socket: Arc<DashMap<u32, Vec<PunchedUdpSocket<R::Socket>>>>,
+    contiguous_base_port: AtomicU16,
+    spray_pacer: super::spray::SprayPacer,
 }
 
 impl<R> UdpSocketArray<R>
@@ -68,11 +75,18 @@ where
             tasks,
 
             tid_to_socket: Arc::new(DashMap::new()),
+            contiguous_base_port: AtomicU16::new(0),
+            spray_pacer: super::spray::SprayPacer::new(),
         }
     }
 
     pub fn started(&self) -> bool {
         !self.sockets.is_empty()
+    }
+
+    pub fn contiguous_base_port(&self) -> Option<u16> {
+        let port = self.contiguous_base_port.load(Ordering::Relaxed);
+        (port != 0).then_some(port)
     }
 
     pub async fn add_new_socket(&self, socket: Arc<R::Socket>) -> anyhow::Result<()> {
@@ -126,19 +140,93 @@ where
 
     #[instrument(err)]
     pub async fn start(&self) -> anyhow::Result<()> {
-        tracing::info!("starting udp socket array");
+        self.start_from_base(Some(STEP_PROBE_PORT)).await
+    }
+
+    #[instrument(err)]
+    pub async fn start_from_base(&self, base_port: Option<u16>) -> anyhow::Result<()> {
+        tracing::info!(?base_port, "starting udp socket array");
+
+        let is_initial_start = self.sockets.is_empty();
+        let previous_base = self.contiguous_base_port.load(Ordering::Relaxed);
+        let mut all_contiguous = base_port.is_some_and(|base| {
+            is_initial_start || previous_base == base
+        });
+        let mut attempted_ports = BTreeSet::new();
 
         while self.sockets.len() < self.max_socket_count {
-            let socket = self
-                .socket_factory
-                .bind_udp(
-                    UdpBindOptions::hole_punch_candidate()
-                        .with_context(self.socket_context.clone().with_ip_version(IpVersion::V4)),
-                )
-                .await?;
+            let used_ports = self
+                .sockets
+                .iter()
+                .map(|entry| entry.key().port())
+                .collect::<BTreeSet<_>>();
+            let candidate_port = base_port.and_then(|base| {
+                (0..self.max_socket_count).find_map(|offset| {
+                    let port = base.checked_add(offset as u16)?;
+                    (!used_ports.contains(&port) && !attempted_ports.contains(&port))
+                        .then_some(port)
+                })
+            });
+
+            let socket = if let Some(port) = candidate_port {
+                let requested = SocketAddr::from(([0, 0, 0, 0], port));
+                match self
+                    .socket_factory
+                    .bind_udp(
+                        UdpBindOptions::hole_punch_candidate()
+                            .with_context(
+                                self.socket_context.clone().with_ip_version(IpVersion::V4),
+                            )
+                            .with_local_addr(Some(requested)),
+                    )
+                    .await
+                {
+                    Ok(socket) => socket,
+                    Err(error) => {
+                        tracing::debug!(
+                            ?error,
+                            port,
+                            "contiguous base port bind failed; falling back to ephemeral"
+                        );
+                        attempted_ports.insert(port);
+                        all_contiguous = false;
+                        self.socket_factory
+                            .bind_udp(
+                                UdpBindOptions::hole_punch_candidate().with_context(
+                                    self.socket_context
+                                        .clone()
+                                        .with_ip_version(IpVersion::V4),
+                                ),
+                            )
+                            .await?
+                    }
+                }
+            } else {
+                all_contiguous = false;
+                self.socket_factory
+                    .bind_udp(
+                        UdpBindOptions::hole_punch_candidate()
+                            .with_context(self.socket_context.clone().with_ip_version(IpVersion::V4)),
+                    )
+                    .await?
+            };
+
+            if let Some(port) = candidate_port
+                && socket.local_addr().ok().map(|addr| addr.port()) != Some(port)
+            {
+                attempted_ports.insert(port);
+                all_contiguous = false;
+            }
             self.add_new_socket(socket).await?;
         }
 
+        if all_contiguous {
+            if let Some(base) = base_port {
+                self.contiguous_base_port.store(base, Ordering::Relaxed);
+            }
+        } else {
+            self.contiguous_base_port.store(0, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -154,6 +242,7 @@ where
 
         for socket in sockets.iter() {
             for _ in 0..3 {
+                self.spray_pacer.wait_turn().await;
                 socket.send_to(data, addr).await?;
             }
         }
@@ -212,7 +301,7 @@ impl<S> Drop for RemoveSocketOnDrop<S> {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::VecDeque,
+        collections::{BTreeSet, VecDeque},
         io,
         sync::atomic::{AtomicU16, Ordering},
     };
@@ -272,6 +361,7 @@ mod tests {
     struct MockFactory {
         next_port: AtomicU16,
         bind_options: TokioMutex<Vec<UdpBindOptions>>,
+        busy_ports: TokioMutex<BTreeSet<u16>>,
     }
 
     impl MockFactory {
@@ -279,6 +369,7 @@ mod tests {
             Self {
                 next_port: AtomicU16::new(10000),
                 bind_options: TokioMutex::new(Vec::new()),
+                busy_ports: TokioMutex::new(BTreeSet::new()),
             }
         }
     }
@@ -288,7 +379,15 @@ mod tests {
         type Socket = MockSocket;
 
         async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
-            self.bind_options.lock().await.push(options);
+            self.bind_options.lock().await.push(options.clone());
+            if let Some(local_addr) = options.local_addr
+                && local_addr.port() > 0
+            {
+                if self.busy_ports.lock().await.contains(&local_addr.port()) {
+                    anyhow::bail!("mock port {} is busy", local_addr.port());
+                }
+                return Ok(Arc::new(MockSocket::new(local_addr, Vec::new())));
+            }
             let port = self.next_port.fetch_add(1, Ordering::Relaxed);
             Ok(Arc::new(MockSocket::new(
                 SocketAddr::from(([127, 0, 0, 1], port)),
@@ -388,6 +487,42 @@ mod tests {
             bind_options[1].local_addr,
             Some("0.0.0.0:30001".parse().unwrap())
         );
+    }
+
+    #[tokio::test]
+    async fn start_falls_back_only_for_busy_candidate_slot() {
+        let runtime = Arc::new(MockFactory::new());
+        runtime.busy_ports.lock().await.insert(30000);
+        let array = UdpSocketArray::new(2, runtime.clone());
+
+        array.start().await.unwrap();
+
+        assert_eq!(array.contiguous_base_port(), None);
+        let bind_options = runtime.bind_options.lock().await;
+        assert_eq!(bind_options.len(), 3);
+        assert_eq!(bind_options[0].local_addr, Some("0.0.0.0:30000".parse().unwrap()));
+        assert_eq!(bind_options[1].local_addr, None);
+        assert_eq!(bind_options[2].local_addr, Some("0.0.0.0:30001".parse().unwrap()));
+        drop(bind_options);
+        assert!(array.sockets.contains_key(&"0.0.0.0:30001".parse().unwrap()));
+        assert!(array.sockets.contains_key(&"127.0.0.1:10000".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn start_refills_missing_contiguous_slot_without_rebinding_existing_socket() {
+        let runtime = Arc::new(MockFactory::new());
+        let array = UdpSocketArray::new(2, runtime.clone());
+        array.start().await.unwrap();
+        array
+            .sockets
+            .remove(&"0.0.0.0:30000".parse().unwrap());
+
+        array.start().await.unwrap();
+
+        let bind_options = runtime.bind_options.lock().await;
+        assert_eq!(bind_options.len(), 3);
+        assert_eq!(bind_options[2].local_addr, Some("0.0.0.0:30000".parse().unwrap()));
+        assert_eq!(array.contiguous_base_port(), Some(30000));
     }
 
     #[tokio::test]

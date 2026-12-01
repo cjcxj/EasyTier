@@ -33,7 +33,7 @@ use super::{
         TcpNatTypeDetector, UdpNatTypeDetector, stun_udp_bind_options, tcp_bind_request,
         udp_bind_request,
     },
-    covering_pool_str,
+    covering_pool_str, measure_port_pattern, DEFAULT_STEP_SAMPLES, MAX_PORT_BLOCK_SPAN,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,6 +323,37 @@ where
                             break;
                         }
                     }
+
+                    let refined_nat_type = old_result.nat_type();
+                    if matches!(
+                        refined_nat_type,
+                        NatType::Symmetric
+                            | NatType::SymmetricEasyInc
+                            | NatType::SymmetricEasyDec
+                            | NatType::Unknown
+                    ) && let Some(server) =
+                        old_result.collect_available_stun_server().first().copied()
+                    {
+                        let seed = old_result.stun_resps.iter().find_map(|resp| {
+                            if resp.stun_server_addr == server {
+                                resp.mapped_socket_addr
+                                    .map(|mapped| (resp.local_addr.port(), mapped.port()))
+                            } else {
+                                None
+                            }
+                        });
+                        let pattern = measure_port_pattern(
+                            &runtime,
+                            &socket_context,
+                            server,
+                            DEFAULT_STEP_SAMPLES,
+                            Duration::from_secs(2),
+                            seed,
+                        )
+                        .await;
+                        tracing::debug!(?pattern, "finish udp port allocator pattern probe");
+                        old_result.set_port_pattern(pattern);
+                    }
                 }
 
                 let mut sleep_sec = 10;
@@ -441,20 +472,52 @@ where
             return StunInfo::default();
         }
 
-        let mut public_ip = BTreeSet::<String>::new();
+        let mut public_ip = Vec::<String>::new();
+        let mut seen_public_ip = BTreeSet::new();
+        let mut push_public_ip = |ip: String| {
+            if seen_public_ip.insert(ip.clone()) {
+                public_ip.push(ip);
+            }
+        };
         if let Some(result) = &udp_result {
-            public_ip.extend(result.public_ips().into_iter().map(|ip| ip.to_string()));
+            for ip in result.all_public_ips() {
+                push_public_ip(ip.to_string());
+            }
         }
         if let Some(result) = &tcp_result {
-            public_ip.extend(result.public_ips().into_iter().map(|ip| ip.to_string()));
+            for ip in result.public_ips() {
+                push_public_ip(ip.to_string());
+            }
         }
         if let Some(ip) = public_ipv6 {
-            public_ip.insert(ip.to_string());
+            push_public_ip(ip.to_string());
         }
         let public_ipv4s = public_ip
             .iter()
             .filter_map(|raw| raw.parse::<Ipv4Addr>().ok())
             .collect::<Vec<_>>();
+        let pattern = udp_result.as_ref().and_then(|result| result.port_pattern());
+        let port_step = pattern
+            .as_ref()
+            .and_then(|pattern| (pattern.port_step != 0).then_some(pattern.port_step));
+        let port_preserve = pattern
+            .as_ref()
+            .and_then(|pattern| pattern.port_preserve.then_some(true));
+        let port_preserve_offset = pattern.as_ref().and_then(|pattern| {
+            pattern
+                .port_preserve
+                .then_some(pattern.port_preserve_offset)
+        });
+        let valid_block = pattern.as_ref().filter(|pattern| {
+            pattern.block_max > pattern.block_min
+                && pattern.block_min > 0
+                && pattern.block_max - pattern.block_min <= MAX_PORT_BLOCK_SPAN
+        });
+        let port_block_min = valid_block.map(|pattern| pattern.block_min as u32);
+        let port_block_max = valid_block.map(|pattern| pattern.block_max as u32);
+        let local_probe_base_port = pattern.as_ref().and_then(|pattern| {
+            (pattern.local_base_port > 0).then_some(pattern.local_base_port as u32)
+        });
 
         StunInfo {
             udp_nat_type: udp_result
@@ -466,7 +529,7 @@ where
                 .map(|result| result.nat_type() as i32)
                 .unwrap_or(NatType::Unknown as i32),
             last_update_time: *self.nat_test_result_time.read().unwrap(),
-            public_ip: public_ip.into_iter().collect(),
+            public_ip,
             min_port: udp_result
                 .as_ref()
                 .map(|result| result.min_port() as u32)
@@ -478,7 +541,12 @@ where
                 .or_else(|| tcp_result.as_ref().map(|result| result.max_port() as u32))
                 .unwrap_or(0),
             egress_pool_cidr: covering_pool_str(&public_ipv4s),
-            ..Default::default()
+            port_step,
+            port_preserve,
+            port_preserve_offset,
+            port_block_min,
+            port_block_max,
+            local_probe_base_port,
         }
     }
 
@@ -811,6 +879,43 @@ mod tests {
 
         assert_eq!(collector.udp_socket_context, udp_context);
         assert_eq!(collector.tcp_socket_context, tcp_context);
+    }
+
+    #[tokio::test]
+    async fn collector_announces_measured_port_pattern() {
+        let collector = StunInfoCollector::new(
+            Arc::new(MockRuntime::default()),
+            Arc::new(MockDns),
+            SocketContext::default(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        collector.started.store(true, Ordering::AcqRel);
+        let mut result = StunNatTypeDetectResult::new(
+            super::client::StunTransport::Udp,
+            "0.0.0.0:0".parse().unwrap(),
+            Vec::new(),
+        );
+        result.set_port_pattern(crate::connectivity::stun::PortPattern {
+            port_step: 118,
+            port_preserve: true,
+            port_preserve_offset: 1000,
+            block_min: 41000,
+            block_max: 41354,
+            local_base_port: 30000,
+            sample_ports: vec![41000, 41118, 41236, 41354],
+        });
+        *collector.udp_nat_test_result.write().unwrap() = Some(result);
+
+        let info = collector.get_stun_info();
+
+        assert_eq!(info.port_step, Some(118));
+        assert_eq!(info.port_preserve, Some(true));
+        assert_eq!(info.port_preserve_offset, Some(1000));
+        assert_eq!(info.port_block_min, Some(41000));
+        assert_eq!(info.port_block_max, Some(41354));
+        assert_eq!(info.local_probe_base_port, Some(30000));
     }
 
     #[tokio::test]
